@@ -32,6 +32,13 @@ export interface ArchivedGame {
   whiteName?: string;
 }
 
+export interface SavedRoomSession {
+  code: string;
+  seat: 1 | 2;
+  token: string;
+  updatedAt: number;
+}
+
 export interface ProblemReview {
   dueAt: number;
   intervalDays: number;
@@ -54,6 +61,7 @@ export interface UserState {
   problemReviews: Record<string, ProblemReview>;
   savedGame: SavedGame | null;
   gameArchive: ArchivedGame[];
+  activeRoom: SavedRoomSession | null;
 }
 
 const STORAGE_KEY = 'goodtogo.state.v1';
@@ -77,7 +85,18 @@ export function defaultState(): UserState {
     problemReviews: {},
     savedGame: null,
     gameArchive: [],
+    activeRoom: null,
   };
+}
+
+export function setActiveRoom(state: UserState, session: SavedRoomSession): UserState {
+  state.activeRoom = session;
+  return state;
+}
+
+export function clearActiveRoom(state: UserState): UserState {
+  state.activeRoom = null;
+  return state;
 }
 
 export function archiveFinishedGame(state: UserState, game: ArchivedGame): UserState {
@@ -109,7 +128,8 @@ export function saveState(state: UserState): void {
 }
 
 export function exportStateJson(state: UserState): string {
-  return JSON.stringify(state, null, 2);
+  // Never export private online room seat tokens into shareable backup files.
+  return JSON.stringify({ ...state, activeRoom: null }, null, 2);
 }
 
 export function importStateJson(json: string): UserState {

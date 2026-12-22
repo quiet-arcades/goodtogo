@@ -4,6 +4,7 @@ import { MOTIFS, computeMotifMastery, statusLabel } from './mastery.js';
 import { QUICK_QUESTIONS, answerQuestion } from './qa.js';
 import type { GameReviewReport, PlyAnalysis } from './review-types.js';
 import { gradeMeta, renderEvalGraph } from './review-ui.js';
+import { computeLiveClocks, formatClockMs, roomToArchivedGame } from './room-helpers.js';
 import { fromSgf, toSgf } from './sgf.js';
 import { playCaptureClick, playIllegalTap, playPassChime, playStoneClick, speakText, stopSpeech } from './sound.js';
 import {
@@ -11,11 +12,13 @@ import {
   SavedGame,
   UserState,
   archiveFinishedGame,
+  clearActiveRoom,
   clearAllState,
   exportStateJson,
   importStateJson,
   loadState,
   saveState,
+  setActiveRoom,
 } from './storage.js';
 import {
   BLACK,
@@ -174,8 +177,12 @@ interface RemoteRoomState {
   moves: number[];
   turn: number;
   winner: number;
+  finishReason?: 'score' | 'resign' | 'timeout' | 'disconnect' | null;
   blackMs: number;
   whiteMs: number;
+  turnStartedAt?: number;
+  serverNowMs?: number;
+  disconnectedSeats?: [boolean, boolean];
   deadMarks: number[];
   accept: [boolean, boolean];
   noDeadMarksNextPass: boolean;
@@ -191,6 +198,17 @@ let roomStatus = '';
 let roomSizeOpt = 9;
 let roomHandicapOpt = 0;
 let roomClocksOpt = false;
+let roomClockAnchorMs = Date.now();
+let roomClockTimer: number | null = null;
+let roomClockBlackEl: HTMLElement | null = null;
+let roomClockWhiteEl: HTMLElement | null = null;
+let roomPrevMoveCount = -1;
+let roomLastCaptured: CapturedStone[] = [];
+let roomMoveNumbers = new Map<number, number>();
+let roomReconnectAttempts = 0;
+let roomReconnectTimer: number | null = null;
+let roomCopiedUntil = 0;
+let roomArchivedCode = '';
 
 interface QAMessage {
   q: string;
@@ -218,7 +236,15 @@ let reviewMoveNumbers = new Map<number, number>();
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string): HTMLElementTagNameMap[K] {
   const node = document.createElement(tag);
-  if (cls) node.className = cls;
+  if (tag === 'button') {
+    (node as HTMLButtonElement).type = 'button';
+  }
+  if (cls) {
+    node.className = cls;
+    if (cls.includes('feedback-box')) {
+      node.setAttribute('aria-live', 'polite');
+    }
+  }
   if (text !== undefined) node.textContent = text;
   return node;
 }
@@ -982,16 +1008,26 @@ function mountChrome(root: HTMLElement): void {
       clearDemoTimer();
       stopSpeech();
       resetPuzzleInteraction(null);
+      stopRoomTimers();
       aiRequestSeq++;
       aiThinking = false;
       lastCaptured = [];
       activeTab = t;
-      if (t === 'problems' && !activeBankProblem) {
-        openBankProblem(getDailyProblem());
+      if (t === 'learn' && currentLesson) {
+        if (learnPhase === 'problem') {
+          setupProblem(currentLesson.problems[problemIndex]);
+        } else if (learnPhase === 'demo') {
+          setupLessonDemo(currentLesson);
+        }
+      }
+      if (t === 'problems') {
+        openBankProblem(activeBankProblem ?? getDailyProblem());
         return;
       }
-      if (t === 'computer' && (!currentGame || currentGame.mode !== 'computer')) {
-        if (state.savedGame && state.savedGame.mode === 'computer') {
+      if (t === 'computer') {
+        if (currentGame && currentGame.mode === 'computer') {
+          replaySavedGame(currentGame);
+        } else if (state.savedGame && state.savedGame.mode === 'computer') {
           currentGame = state.savedGame;
           replaySavedGame(currentGame);
           playNote = 'Resumed your saved game.';
@@ -1000,8 +1036,10 @@ function mountChrome(root: HTMLElement): void {
           return;
         }
       }
-      if (t === 'shared' && (!currentGame || currentGame.mode !== 'shared')) {
-        if (state.savedGame && state.savedGame.mode === 'shared') {
+      if (t === 'shared') {
+        if (currentGame && currentGame.mode === 'shared') {
+          replaySavedGame(currentGame);
+        } else if (state.savedGame && state.savedGame.mode === 'shared') {
           currentGame = state.savedGame;
           replaySavedGame(currentGame);
           playNote = 'Resumed shared board.';
@@ -1009,6 +1047,11 @@ function mountChrome(root: HTMLElement): void {
           startNewGame('shared', 7, 15, 0, 1, 0);
           return;
         }
+      }
+      if (t === 'friend' && roomState) {
+        engine.newGame(roomState.size, roomState.komiX2, 0);
+        if (roomState.handicap >= 2) engine.setupHandicap(roomState.handicap);
+        for (const mv of roomState.moves) engine.play(mv);
       }
       if (t === 'review') {
         if (!reviewGame && state.gameArchive.length > 0) {
@@ -1146,6 +1189,12 @@ function mountChrome(root: HTMLElement): void {
       reviewCoachNotes = '';
       reviewStatus = '';
       resetPuzzleInteraction(null);
+      stopRoomTimers();
+      roomSocket?.close();
+      roomSocket = null;
+      roomState = null;
+      roomSeat = 0;
+      roomToken = '';
       state = clearAllState();
       currentGame = null;
       currentLesson = null;
@@ -1687,7 +1736,7 @@ function updatePlayView(mode: 'computer' | 'shared'): void {
   }
 
   const nodes: Node[] = [];
-  nodes.push(el('h2', '', mode === 'computer' ? `Play Computer (GTG Level ${state.gtgLevel})` : 'Two on one device'));
+  nodes.push(el('h2', '', mode === 'computer' ? `Play Computer · Lv ${state.gtgLevel}` : 'Two on one device'));
 
   if (currentGame) {
     const blackName = mode === 'computer' ? 'You (Black)' : 'Black';
@@ -1852,35 +1901,166 @@ function updatePlayView(mode: 'computer' | 'shared'): void {
   sidePanel.replaceChildren(...nodes);
 }
 
-function connectRoomSocket(code: string, token: string): void {
+function stopRoomTimers(): void {
+  if (roomClockTimer !== null) {
+    window.clearInterval(roomClockTimer);
+    roomClockTimer = null;
+  }
+  if (roomReconnectTimer !== null) {
+    window.clearTimeout(roomReconnectTimer);
+    roomReconnectTimer = null;
+  }
+}
+
+function updateLiveClockDom(): void {
+  if (!roomState || !roomClockBlackEl || !roomClockWhiteEl) return;
+  const live = computeLiveClocks(roomState, roomClockAnchorMs, Date.now());
+  roomClockBlackEl.textContent = `Black ${formatClockMs(live.blackMs)}`;
+  roomClockWhiteEl.textContent = `White ${formatClockMs(live.whiteMs)}`;
+  roomClockBlackEl.classList.toggle('active', roomState.phase === 'playing' && roomState.turn === BLACK);
+  roomClockWhiteEl.classList.toggle('active', roomState.phase === 'playing' && roomState.turn === WHITE);
+  roomClockBlackEl.classList.toggle('clock-low', roomState.clocksOn && live.lowBlack);
+  roomClockWhiteEl.classList.toggle('clock-low', roomState.clocksOn && live.lowWhite);
+}
+
+function syncRoomClockTicker(): void {
+  if (activeTab === 'friend' && roomState?.phase === 'playing' && roomState.clocksOn) {
+    updateLiveClockDom();
+    if (roomClockTimer === null) {
+      roomClockTimer = window.setInterval(updateLiveClockDom, 250);
+    }
+  } else if (roomClockTimer !== null) {
+    window.clearInterval(roomClockTimer);
+    roomClockTimer = null;
+  }
+}
+
+function formatRoomFinishMessage(snap: RemoteRoomState): string {
+  const winName = snap.winner === BLACK ? 'Black' : snap.winner === WHITE ? 'White' : 'Draw';
+  if (snap.finishReason === 'resign') {
+    return `Game over — ${winName} wins by resignation.`;
+  }
+  if (snap.finishReason === 'timeout') {
+    return `Game over — ${winName} wins on time.`;
+  }
+  if (snap.finishReason === 'disconnect') {
+    return `Game over — ${winName} wins (friend disconnected).`;
+  }
+  if (snap.score) {
+    return `Game over — Black ${snap.score.black}, White ${snap.score.white} (${winName} wins)`;
+  }
+  return `Game over — ${winName} wins`;
+}
+
+function connectRoomSocket(code: string, token: string, isReconnect = false): void {
+  stopRoomTimers();
   if (roomSocket) {
+    roomSocket.onclose = null;
     roomSocket.close();
     roomSocket = null;
   }
+  if (!isReconnect) {
+    roomReconnectAttempts = 0;
+  }
+  roomPrevMoveCount = -1;
+  roomLastCaptured = [];
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const ws = new WebSocket(`${proto}//${location.host}/api/rooms/${code}/ws?token=${encodeURIComponent(token)}`);
   roomSocket = ws;
+  ws.onopen = () => {
+    roomReconnectAttempts = 0;
+  };
   ws.onmessage = (ev) => {
     try {
       const msg = JSON.parse(String(ev.data)) as { type: string; seat?: 1 | 2; state?: RemoteRoomState; reason?: string };
       if (msg.type === 'state' && msg.state) {
         if (msg.seat) roomSeat = msg.seat;
+        const prevCount = roomPrevMoveCount;
+        const prevPhase = roomState?.phase;
         roomState = msg.state;
+        const serverNow = msg.state.serverNowMs ?? Date.now();
+        const turnStart = msg.state.turnStartedAt ?? serverNow;
+        roomClockAnchorMs = Date.now() - Math.max(0, serverNow - turnStart);
+
+        if (roomSeat === 1 || roomSeat === 2) {
+          setActiveRoom(state, { code: msg.state.code, seat: roomSeat, token, updatedAt: Date.now() });
+          saveState(state);
+        }
+
         engine.newGame(roomState.size, roomState.komiX2, 0);
         if (roomState.handicap >= 2) engine.setupHandicap(roomState.handicap);
-        for (const mv of roomState.moves) engine.play(mv);
-        roomStatus =
-          roomState.phase === 'waiting'
-            ? `Waiting for friend… Share code ${roomState.code}`
-            : roomState.phase === 'marking'
-            ? 'Double pass! Tap dead stones to mark, then both press Accept.'
-            : roomState.phase === 'finished'
-            ? roomState.score
-              ? `Game over — Black ${roomState.score.black}, White ${roomState.score.white}`
-              : `Game over — ${roomState.winner === BLACK ? 'Black' : 'White'} wins`
+        roomMoveNumbers = new Map<number, number>();
+        let beforeLastGrid: Uint8Array | null = null;
+        let lastPlayedCaps = 0;
+        for (let i = 0; i < roomState.moves.length; i++) {
+          const mv = roomState.moves[i];
+          const isLast = i === roomState.moves.length - 1;
+          const prevGrid = engine.getGrid();
+          const activeColor = engine.turn;
+          const prevCaps = engine.captures(activeColor);
+          if (isLast) beforeLastGrid = prevGrid;
+          const ok = engine.play(mv) === PLAY_OK;
+          if (ok) {
+            const nextGrid = engine.getGrid();
+            for (let p = 0; p < nextGrid.length; p++) {
+              if (prevGrid[p] !== EMPTY && nextGrid[p] === EMPTY) {
+                roomMoveNumbers.delete(p);
+              }
+            }
+            if (mv >= 0 && nextGrid[mv] !== EMPTY) {
+              roomMoveNumbers.set(mv, i + 1);
+            }
+            if (isLast) {
+              lastPlayedCaps = engine.captures(activeColor) - prevCaps;
+            }
+          }
+        }
+
+        if (prevCount >= 0 && roomState.moves.length > prevCount) {
+          const lastMv = roomState.moves[roomState.moves.length - 1];
+          if (beforeLastGrid) {
+            roomLastCaptured = diffCaptured(beforeLastGrid, engine.getGrid());
+          }
+          if (lastMv === PASS_POINT) {
+            playPassChime(state.soundOn);
+          } else if (lastPlayedCaps > 0) {
+            playCaptureClick(state.soundOn, lastPlayedCaps);
+          } else {
+            playStoneClick(state.soundOn);
+          }
+        }
+        roomPrevMoveCount = roomState.moves.length;
+
+        if (roomState.phase === 'expired') {
+          clearActiveRoom(state);
+          saveState(state);
+          stopRoomTimers();
+          roomStatus = 'This room has expired.';
+        } else if (roomState.phase === 'finished') {
+          stopRoomTimers();
+          if (prevPhase && prevPhase !== 'finished') {
+            playPassChime(state.soundOn);
+          }
+          if (roomState.moves.length > 0 && roomArchivedCode !== roomState.code) {
+            archiveFinishedGame(state, roomToArchivedGame(roomState, roomSeat));
+            saveState(state);
+            roomArchivedCode = roomState.code;
+          }
+          roomStatus = formatRoomFinishMessage(roomState);
+        } else if (roomState.phase === 'waiting') {
+          roomStatus = `Waiting for friend… Share code ${roomState.code}`;
+        } else if (roomState.phase === 'marking') {
+          roomStatus = 'Double pass! Tap dead stones to mark, then both press Accept.';
+        } else {
+          const oppIdx = roomSeat === 1 ? 1 : 0;
+          const oppDisc = Boolean(roomState.disconnectedSeats?.[oppIdx]);
+          roomStatus = oppDisc
+            ? 'Friend disconnected — waiting for reconnect (claimable after 3m).'
             : roomState.turn === roomSeat
             ? 'Your turn.'
             : "Friend's turn.";
+        }
+        syncRoomClockTicker();
         render();
       } else if (msg.type === 'error' && msg.reason) {
         roomStatus = msg.reason;
@@ -1891,9 +2071,25 @@ function connectRoomSocket(code: string, token: string): void {
     }
   };
   ws.onclose = () => {
-    if (roomState && roomState.phase !== 'finished') {
-      roomStatus = 'Disconnected — reconnect with the same code or wait.';
-      render();
+    if (roomSocket === ws) roomSocket = null;
+    if (roomState && roomState.phase !== 'finished' && roomState.phase !== 'expired' && roomToken) {
+      if (roomReconnectAttempts < 3) {
+        const delayMs = [1000, 2000, 4000][roomReconnectAttempts];
+        roomReconnectAttempts += 1;
+        roomStatus = `Disconnected — reconnecting (attempt ${roomReconnectAttempts}/3)...`;
+        render();
+        const targetCode = roomState.code;
+        const targetToken = roomToken;
+        roomReconnectTimer = window.setTimeout(() => {
+          roomReconnectTimer = null;
+          if (roomToken === targetToken && roomState?.code === targetCode) {
+            connectRoomSocket(targetCode, targetToken, true);
+          }
+        }, delayMs);
+      } else {
+        roomStatus = 'Disconnected — tap Reconnect to rejoin.';
+        render();
+      }
     }
   };
 }
@@ -1902,6 +2098,34 @@ function renderFriendLobby(): HTMLElement {
   const layout = el('div', 'play-layout');
 
   const createCard = el('div', 'card side-panel');
+  const savedRoom = state.activeRoom && Date.now() - state.activeRoom.updatedAt < 24 * 60 * 60 * 1000 ? state.activeRoom : null;
+  if (savedRoom) {
+    const resume = el('div', 'resume-room-card');
+    const colorLabel = savedRoom.seat === 1 ? 'Black' : 'White';
+    resume.append(
+      el('div', 'lesson-title', `Resume Room ${savedRoom.code} (${colorLabel})`),
+      el('div', 'muted', 'You have an active game saved on this device.')
+    );
+    const rActions = el('div', 'actions');
+    const recBtn = el('button', 'btn primary small', 'Reconnect');
+    recBtn.addEventListener('click', () => {
+      roomSeat = savedRoom.seat;
+      roomToken = savedRoom.token;
+      roomJoinCode = savedRoom.code;
+      roomStatus = 'Reconnecting...';
+      connectRoomSocket(savedRoom.code, savedRoom.token, true);
+      render();
+    });
+    const disBtn = el('button', 'btn secondary small', 'Dismiss');
+    disBtn.addEventListener('click', () => {
+      clearActiveRoom(state);
+      saveState(state);
+      render();
+    });
+    rActions.append(recBtn, disBtn);
+    resume.appendChild(rActions);
+    createCard.appendChild(resume);
+  }
   createCard.append(
     el('h2', '', 'Create a room'),
     el('p', 'muted', 'No names, no chat, no sign-in. Hints and the coach are off in rooms (honour-based).')
@@ -1948,6 +2172,9 @@ function renderFriendLobby(): HTMLElement {
         roomSeat = 1;
         roomToken = data.token;
         roomState = data.state;
+        roomArchivedCode = '';
+        setActiveRoom(state, { code: data.state.code, seat: 1, token: data.token, updatedAt: Date.now() });
+        saveState(state);
         connectRoomSocket(roomState.code, roomToken);
       } else {
         roomStatus = data.reason ?? 'Could not create room.';
@@ -1989,6 +2216,9 @@ function renderFriendLobby(): HTMLElement {
         roomSeat = 2;
         roomToken = data.token;
         roomState = data.state;
+        roomArchivedCode = '';
+        setActiveRoom(state, { code: data.state.code, seat: 2, token: data.token, updatedAt: Date.now() });
+        saveState(state);
         connectRoomSocket(roomState.code, roomToken);
       } else {
         roomStatus = data.reason ?? 'Could not join room.';
@@ -2021,7 +2251,10 @@ function updateFriendBoard(): void {
     showHelpers: false,
     highContrast: state.highContrast,
     showCoords: state.showCoords,
-    disabled: roomState.phase === 'finished' || roomState.phase === 'waiting',
+    showMoveNumbers: state.showMoveNumbers,
+    moveNumbers: state.showMoveNumbers ? roomMoveNumbers : null,
+    capturedPoints: roomLastCaptured,
+    disabled: roomState.phase === 'finished' || roomState.phase === 'waiting' || roomState.phase === 'expired',
     onSelectPoint: (idx) => {
       if (!roomSocket || !roomState) return;
       if (roomState.phase === 'marking') {
@@ -2044,6 +2277,23 @@ function updateFriendBoard(): void {
 
   const nodes: Node[] = [];
   const shareUrl = `${location.origin}/#room=${roomState.code}`;
+  const inviteRow = el('div', 'invite-row');
+  inviteRow.appendChild(el('span', 'muted', shareUrl));
+  const copyBtn = el('button', 'btn secondary small', Date.now() < roomCopiedUntil ? 'Copied!' : 'Copy Invite Link');
+  copyBtn.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(shareUrl);
+      roomCopiedUntil = Date.now() + 2000;
+    } catch {
+      prompt('Copy invite link:', shareUrl);
+    }
+    render();
+    window.setTimeout(() => {
+      if (activeTab === 'friend' && roomState) render();
+    }, 2050);
+  });
+  inviteRow.appendChild(copyBtn);
+
   nodes.push(
     el('h2', '', `Room ${roomState.code} (You are ${roomSeat === 1 ? 'Black' : 'White'})`),
     buildPlayerHud(
@@ -2052,16 +2302,25 @@ function updateFriendBoard(): void {
       engine.captures(BLACK),
       engine.captures(WHITE),
       roomState.turn,
-      roomState.phase === 'finished',
+      roomState.phase === 'finished' || roomState.phase === 'expired',
       false
     ),
-    el('div', 'muted', `Share link: ${shareUrl}`),
+    inviteRow,
     el('div', 'feedback-box', roomStatus)
   );
 
   if (roomState.clocksOn) {
-    const fmt = (ms: number) => `${Math.floor(ms / 60000)}:${String(Math.floor((ms % 60000) / 1000)).padStart(2, '0')}`;
-    nodes.push(el('div', 'score-row', `Clocks — Black ${fmt(roomState.blackMs)} · White ${fmt(roomState.whiteMs)}`));
+    const live = computeLiveClocks(roomState, roomClockAnchorMs, Date.now());
+    const clockRow = el('div', 'clock-row');
+    const bPill = el('span', `clock-pill${roomState.phase === 'playing' && roomState.turn === BLACK ? ' active' : ''}${live.lowBlack ? ' clock-low' : ''}`, `Black ${formatClockMs(live.blackMs)}`);
+    const wPill = el('span', `clock-pill${roomState.phase === 'playing' && roomState.turn === WHITE ? ' active' : ''}${live.lowWhite ? ' clock-low' : ''}`, `White ${formatClockMs(live.whiteMs)}`);
+    roomClockBlackEl = bPill;
+    roomClockWhiteEl = wPill;
+    clockRow.append(bPill, wPill);
+    nodes.push(clockRow);
+  } else {
+    roomClockBlackEl = null;
+    roomClockWhiteEl = null;
   }
 
   const actions = el('div', 'actions');
@@ -2069,28 +2328,66 @@ function updateFriendBoard(): void {
     const passBtn = el('button', 'btn secondary', 'Pass');
     passBtn.disabled = roomState.turn !== roomSeat;
     passBtn.addEventListener('click', () => roomSocket?.send(JSON.stringify({ type: 'play', idx: PASS_POINT })));
-    actions.appendChild(passBtn);
+    const resignBtn = el('button', 'btn secondary', 'Resign');
+    resignBtn.addEventListener('click', () => {
+      if (confirm('Resign this game?')) {
+        roomSocket?.send(JSON.stringify({ type: 'resign' }));
+      }
+    });
+    actions.append(passBtn, resignBtn);
   } else if (roomState.phase === 'marking') {
     const marksHash = [...roomState.deadMarks].sort((a, b) => a - b).join(',');
     const accBtn = el('button', 'btn primary', roomState.accept[roomSeat - 1] ? 'Accepted ✓' : 'Accept dead stones');
     accBtn.addEventListener('click', () => roomSocket?.send(JSON.stringify({ type: 'accept_marks', hash: marksHash })));
     const disBtn = el('button', 'btn secondary', 'Disagree (resume)');
     disBtn.addEventListener('click', () => roomSocket?.send(JSON.stringify({ type: 'disagree_marks' })));
-    actions.append(accBtn, disBtn);
+    const resignBtn = el('button', 'btn secondary', 'Resign');
+    resignBtn.addEventListener('click', () => {
+      if (confirm('Resign this game?')) {
+        roomSocket?.send(JSON.stringify({ type: 'resign' }));
+      }
+    });
+    actions.append(accBtn, disBtn, resignBtn);
+  } else if (roomState.phase === 'finished' && roomState.moves.length > 0) {
+    const reviewBtn = el('button', 'btn primary', 'Review Game');
+    reviewBtn.addEventListener('click', () => {
+      stopRoomTimers();
+      openReviewForGame(roomToArchivedGame(roomState!, roomSeat), true);
+    });
+    actions.appendChild(reviewBtn);
+  }
+
+  if (
+    (!roomSocket || roomSocket.readyState !== WebSocket.OPEN) &&
+    roomToken &&
+    roomState.phase !== 'finished' &&
+    roomState.phase !== 'expired'
+  ) {
+    const recBtn = el('button', 'btn primary', 'Reconnect');
+    recBtn.addEventListener('click', () => connectRoomSocket(roomState!.code, roomToken, true));
+    actions.appendChild(recBtn);
   }
 
   const leaveBtn = el('button', 'btn secondary', 'Leave room');
   leaveBtn.addEventListener('click', () => {
-    roomSocket?.close();
-    roomSocket = null;
+    stopRoomTimers();
+    if (roomSocket) {
+      roomSocket.onclose = null;
+      roomSocket.close();
+      roomSocket = null;
+    }
     roomState = null;
     roomSeat = 0;
     roomToken = '';
+    roomLastCaptured = [];
+    clearActiveRoom(state);
+    saveState(state);
     render();
   });
   actions.appendChild(leaveBtn);
   nodes.push(actions);
   sidePanel.replaceChildren(...nodes);
+  syncRoomClockTicker();
 }
 
 function replayReviewBoard(): void {
@@ -2683,6 +2980,16 @@ async function boot(): Promise<void> {
   if (hashMatch) {
     roomJoinCode = hashMatch[1].toUpperCase();
     activeTab = 'friend';
+    if (
+      state.activeRoom &&
+      state.activeRoom.code === roomJoinCode &&
+      Date.now() - state.activeRoom.updatedAt < 24 * 60 * 60 * 1000
+    ) {
+      roomSeat = state.activeRoom.seat;
+      roomToken = state.activeRoom.token;
+      roomStatus = 'Reconnecting...';
+      connectRoomSocket(state.activeRoom.code, state.activeRoom.token, true);
+    }
   }
 
   window.addEventListener('keydown', (e: KeyboardEvent) => {
