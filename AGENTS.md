@@ -9,14 +9,14 @@ and the coach. The plan is in
 - It's original work. No other Go app's, server's or book's name, art, sounds or problems.
   Problems are our own or cut from computer games, each proved by the solver, with its source
   recorded.
-- Kids may play. No analytics, no free-text input to Claude, no personal data beyond what the
+- Kids may play. No analytics, no free-text input to Gemini, no personal data beyond what the
   spec lists. Progress stays on the device.
 - Game logic lives in the Go module, never duplicated in TypeScript. Browser and Worker load the
   same compiled `.wasm`. Keep the Go code TinyGo-compatible.
-- Claude never reads the board itself: every fact in a coach request comes from the rules module
+- Gemini never reads the board itself: every fact in a coach request comes from the rules module
   or the engine, as structured data the Worker checks.
-- The Claude API key lives only in a Cloudflare Worker secret. Never in the repo, a claude.ai
-  environment, tests or chat. Tests never call the real Claude API or Cloudflare.
+- The Google AI Studio API key (`GEMINI_API_KEY`) lives only in a Cloudflare Worker secret. Never
+  in the repo, tests or chat. Tests never call the real Gemini API or Cloudflare.
 - Keep the spend controls in the spec true (workspace limit, reserved budget, per-user limits,
   fail closed) and the room quotas. A change that weakens them, the allowlist or the
   structured-only coach input needs the owner's explicit yes.

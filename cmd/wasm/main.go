@@ -13,8 +13,10 @@ var (
 	terrBuf     [engine.MaxPoints]uint8
 	ownBuf      [engine.MaxPoints]int8
 	deadBuf     [engine.MaxPoints]uint8
-	lastBlackX2 int32
-	lastWhiteX2 int32
+	lastBlackX2           int32
+	lastWhiteX2           int32
+	lastAnalysisWinRateBp int32
+	lastAnalysisLeadX2    int32
 )
 
 func ensureBoard() {
@@ -185,4 +187,23 @@ func gtg_detect_coach_tags(idx int32) uint32 {
 func gtg_resume_after_pass(nextTurn int32) {
 	ensureBoard()
 	board.ResumeAfterPass(uint8(nextTurn))
+}
+
+//export gtg_analyze_position
+func gtg_analyze_position(playouts int32, seed uint32) int32 {
+	ensureBoard()
+	best, bp, leadX2 := engine.AnalyzePosition(board, int(playouts), uint64(seed))
+	lastAnalysisWinRateBp = int32(bp)
+	lastAnalysisLeadX2 = int32(leadX2)
+	return int32(best)
+}
+
+//export gtg_analysis_winrate_bp
+func gtg_analysis_winrate_bp() int32 {
+	return lastAnalysisWinRateBp
+}
+
+//export gtg_analysis_lead_x2
+func gtg_analysis_lead_x2() int32 {
+	return lastAnalysisLeadX2
 }

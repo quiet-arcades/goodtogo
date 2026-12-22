@@ -351,3 +351,117 @@ body {
 .qa-q { font-size: 0.85rem; color: var(--muted); margin-bottom: 4px; }
 .qa-title { font-weight: 600; margin-bottom: 4px; }
 .qa-a { margin: 0 0 6px; }
+
+/* Game Review (Sprint 2) */
+.eval-graph {
+  width: 100%;
+  height: auto;
+  display: block;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-sunken);
+}
+.eval-bg-black { fill: rgba(23, 25, 29, 0.08); }
+.eval-bg-white { fill: rgba(250, 248, 242, 0.35); }
+.eval-midline { stroke: var(--border); stroke-width: 1; stroke-dasharray: 3 3; }
+.eval-area { fill: var(--accent); opacity: 0.16; }
+.eval-line { fill: none; stroke: var(--text); stroke-width: 1.8; stroke-linejoin: round; }
+.eval-cursor-line { stroke: var(--accent); stroke-width: 1.4; opacity: 0.8; }
+.eval-cursor-dot { fill: var(--accent); stroke: var(--surface); stroke-width: 1.2; }
+.eval-swing-dot { stroke: var(--surface); stroke-width: 1.2; }
+.eval-swing-dot.grade-inaccuracy { fill: #d99a00; }
+.eval-swing-dot.grade-mistake { fill: #d96b27; }
+.eval-swing-dot.grade-blunder { fill: #c63636; }
+.eval-swing-dot.grade-good, .eval-swing-dot.grade-best { fill: var(--liberty); }
+.eval-hit-band { cursor: pointer; }
+.eval-label {
+  font-family: var(--font-mono);
+  font-size: 8px;
+  fill: var(--muted);
+  pointer-events: none;
+}
+
+.scrubber-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.scrubber-slider { flex: 1; accent-color: var(--accent); }
+
+.accuracy-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.grade-pill {
+  display: inline-block;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 999px;
+  vertical-align: middle;
+}
+.grade-pill.grade-best { background: #1f7a4c; color: #fff; }
+.grade-pill.grade-good { background: #3b6f9b; color: #fff; }
+.grade-pill.grade-inaccuracy { background: #d99a00; color: #1a1506; }
+.grade-pill.grade-mistake { background: #d96b27; color: #fff; }
+.grade-pill.grade-blunder { background: #c63636; color: #fff; }
+
+.progress-bar {
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--surface-sunken);
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+.progress-fill {
+  height: 100%;
+  background: var(--accent);
+  transition: width 120ms linear;
+}
+
+.swing-list, .archive-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.swing-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  background: var(--surface-sunken);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+}
+.swing-jump {
+  background: none;
+  border: none;
+  color: var(--text);
+  cursor: pointer;
+  font: inherit;
+  font-size: 0.86rem;
+  font-weight: 600;
+  padding: 0;
+  text-align: left;
+}
+.archive-item {
+  text-align: left;
+  background: var(--surface-sunken);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 7px 10px;
+  cursor: pointer;
+  color: var(--text);
+  font: inherit;
+  font-size: 0.84rem;
+}
+.archive-item.active {
+  border-color: var(--accent);
+  background: var(--surface);
+  font-weight: 600;
+}

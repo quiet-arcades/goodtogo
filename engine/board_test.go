@@ -197,3 +197,40 @@ func TestHandicapAndGTGAndOwnership(t *testing.T) {
 		t.Fatalf("expected positive black score")
 	}
 }
+
+func TestMCTSTreeAndAnalyzePosition(t *testing.T) {
+	// 1) 7x7 Capture Go (first to 1 capture) with White stone in atari: Black must capture at (3,4).
+	b := NewBoard(7, 0, 1)
+	b.SetStone(pt(7, 3, 3), White)
+	b.SetStone(pt(7, 2, 3), Black)
+	b.SetStone(pt(7, 4, 3), Black)
+	b.SetStone(pt(7, 3, 2), Black)
+	b.ResetHistory()
+	b.Turn = Black
+
+	mv := ChooseMoveGTG(b, 6, 12345)
+	if mv != pt(7, 3, 4) {
+		t.Fatalf("expected GTG L6 to capture White stone at (3,3) by playing (3,4), got %d", mv)
+	}
+
+	// 2) 5x5 Black-dominated position: positive scoreLeadX2 and valid winRateBp.
+	dom := NewBoard(5, 1, 0)
+	for r := 0; r < 5; r++ {
+		dom.SetStone(pt(5, r, 1), Black)
+		dom.SetStone(pt(5, r, 2), Black)
+	}
+	dom.SetStone(pt(5, 4, 4), White)
+	dom.ResetHistory()
+	dom.Turn = Black
+
+	best, bp, leadX2 := AnalyzePosition(dom, 80, 777)
+	if best != PassPoint && dom.IsLegal(best) != PlayOK {
+		t.Fatalf("AnalyzePosition returned illegal bestMove %d", best)
+	}
+	if bp < 0 || bp > 10000 {
+		t.Fatalf("AnalyzePosition winRateBp out of range: %d", bp)
+	}
+	if leadX2 <= 0 {
+		t.Fatalf("expected positive scoreLeadX2 on Black-dominated 5x5, got %d", leadX2)
+	}
+}

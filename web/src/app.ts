@@ -1,10 +1,15 @@
-import { CapturedStone, renderBoard } from './board.js';
+import { BoardArrow, CapturedStone, renderBoard } from './board.js';
 import { EngineWorkerClient } from './engine-client.js';
 import { QUICK_QUESTIONS, answerQuestion } from './qa.js';
+import type { GameReviewReport, PlyAnalysis } from './review-types.js';
+import { gradeMeta, renderEvalGraph } from './review-ui.js';
+import { fromSgf, toSgf } from './sgf.js';
 import { playCaptureClick, playIllegalTap, playPassChime, playStoneClick, speakText, stopSpeech } from './sound.js';
 import {
+  ArchivedGame,
   SavedGame,
   UserState,
+  archiveFinishedGame,
   clearAllState,
   exportStateJson,
   importStateJson,
@@ -84,7 +89,7 @@ interface ProblemsPayload {
   problems: BankProblem[];
 }
 
-type Tab = 'learn' | 'problems' | 'computer' | 'shared' | 'friend' | 'qa';
+type Tab = 'learn' | 'problems' | 'computer' | 'shared' | 'friend' | 'review' | 'qa';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -178,6 +183,21 @@ interface QAMessage {
 }
 let qaHistory: QAMessage[] = [];
 let qaInputDraft = '';
+
+// Game Review state (Sprint 2)
+let reviewGame: ArchivedGame | null = null;
+let reviewReport: GameReviewReport | null = null;
+let reviewPly = 0;
+let reviewAnalyzing = false;
+let reviewProgressDone = 0;
+let reviewProgressTotal = 0;
+let reviewReqSeq = 0;
+let reviewHeatmapReqSeq = 0;
+let reviewShowHeatmap = false;
+let reviewHeatmapTerritory: Uint8Array | null = null;
+let reviewCoachNotes = '';
+let reviewStatus = '';
+let reviewMoveNumbers = new Map<number, number>();
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string): HTMLElementTagNameMap[K] {
   const node = document.createElement(tag);
@@ -348,6 +368,31 @@ function startNewGame(
   }
 }
 
+function archiveCurrentIfFinished(game: SavedGame): ArchivedGame | null {
+  if (engine.winner === 0) return null;
+  const sc = game.captureTarget === 0 && deadOverlay ? engine.scoreWithDead(deadOverlay) : engine.areaScore();
+  const archived: ArchivedGame = {
+    id: `${game.mode}-${game.updatedAt}-${game.moves.length}`,
+    mode: game.mode,
+    size: game.size,
+    komiX2: game.komiX2,
+    captureTarget: game.captureTarget,
+    level: game.level,
+    handicap: game.handicap,
+    playerColor: game.playerColor,
+    moves: [...game.moves],
+    winner: engine.winner,
+    blackScore: sc.black,
+    whiteScore: sc.white,
+    finishedAt: Date.now(),
+    blackName: game.mode === 'computer' ? 'You' : 'Black',
+    whiteName: game.mode === 'computer' ? `Computer (Lv ${game.level})` : 'White',
+  };
+  archiveFinishedGame(state, archived);
+  saveState(state);
+  return archived;
+}
+
 function recordRankedOutcome(playerWon: boolean): string {
   if (!currentGame || currentGame.assisted || currentGame.captureTarget > 0) {
     return '';
@@ -425,6 +470,7 @@ function triggerComputerMove(): void {
       }
 
       if (engine.winner !== 0) {
+        archiveCurrentIfFinished(game);
         const rankMsg = recordRankedOutcome(engine.winner === BLACK);
         playNote = scoreSummary + rankMsg;
         playPassChime(state.soundOn);
@@ -504,6 +550,7 @@ function handleBoardSelectInGame(idx: number): void {
 
   const warnText = formatWarnings(warnings, state.eli5Mode);
   if (engine.winner !== 0) {
+    archiveCurrentIfFinished(currentGame);
     if (currentGame.mode === 'computer' && engine.winner === BLACK && currentGame.captureTarget === 1) {
       state.captureWinsStage1 += 1;
       saveState(state);
@@ -743,7 +790,7 @@ function mountChrome(root: HTMLElement): void {
   brand.append(mark, brandText);
 
   const nav = el('nav', 'tabs');
-  (['learn', 'problems', 'computer', 'shared', 'friend', 'qa'] as Tab[]).forEach((t) => {
+  (['learn', 'problems', 'computer', 'shared', 'friend', 'review', 'qa'] as Tab[]).forEach((t) => {
     const label =
       t === 'learn'
         ? 'Learn'
@@ -755,6 +802,8 @@ function mountChrome(root: HTMLElement): void {
         ? 'Two on One Device'
         : t === 'friend'
         ? 'Play a Friend'
+        : t === 'review'
+        ? 'Review'
         : 'Rules Q&A';
     const btn = el('button', 'tab', label);
     btn.addEventListener('click', () => {
@@ -786,6 +835,15 @@ function mountChrome(root: HTMLElement): void {
         } else {
           startNewGame('shared', 7, 15, 0, 1, 0);
           return;
+        }
+      }
+      if (t === 'review') {
+        if (!reviewGame && state.gameArchive.length > 0) {
+          openReviewForGame(state.gameArchive[0], false);
+          return;
+        }
+        if (reviewGame) {
+          replayReviewBoard();
         }
       }
       render();
@@ -1048,6 +1106,8 @@ function render(): void {
     } else {
       updateFriendBoard();
     }
+  } else if (activeTab === 'review') {
+    updateReviewView();
   } else {
     mountedViewKey = 'qa';
     activeBoardBox = null;
@@ -1409,6 +1469,26 @@ function updatePlayView(mode: 'computer' | 'shared'): void {
 
     if (engine.winner !== 0 && currentGame.captureTarget === 0) {
       const coachRow = el('div', 'actions');
+      const openRevBtn = el('button', 'btn primary', 'Review Game');
+      openRevBtn.addEventListener('click', () => {
+        const archived = archiveCurrentIfFinished(currentGame!) ?? {
+          id: `${currentGame!.mode}-${currentGame!.updatedAt}-${currentGame!.moves.length}`,
+          mode: currentGame!.mode,
+          size: currentGame!.size,
+          komiX2: currentGame!.komiX2,
+          captureTarget: currentGame!.captureTarget,
+          level: currentGame!.level,
+          handicap: currentGame!.handicap,
+          playerColor: currentGame!.playerColor,
+          moves: [...currentGame!.moves],
+          winner: engine.winner,
+          blackScore: engine.areaScore().black,
+          whiteScore: engine.areaScore().white,
+          finishedAt: Date.now(),
+        };
+        openReviewForGame(archived, true);
+      });
+
       const voiceBtn = el('button', 'btn secondary small', `Coach: ${coachVoice}`);
       voiceBtn.addEventListener('click', () => {
         coachVoice = coachVoice === 'beginner' ? 'club' : 'beginner';
@@ -1463,7 +1543,7 @@ function updatePlayView(mode: 'computer' | 'shared'): void {
         render();
       });
 
-      coachRow.append(voiceBtn, reviewBtn);
+      coachRow.append(openRevBtn, voiceBtn, reviewBtn);
       nodes.push(coachRow);
       if (coachNotes) {
         nodes.push(el('div', 'feedback-box', coachNotes));
@@ -1715,6 +1795,495 @@ function updateFriendBoard(): void {
   sidePanel.replaceChildren(...nodes);
 }
 
+function replayReviewBoard(): void {
+  if (!reviewGame) return;
+  const maxPly = reviewGame.moves.length;
+  reviewPly = Math.max(0, Math.min(maxPly, reviewPly));
+
+  engine.newGame(reviewGame.size, reviewGame.komiX2, reviewGame.captureTarget);
+  if (reviewGame.handicap >= 2) {
+    engine.setupHandicap(reviewGame.handicap);
+  }
+  reviewMoveNumbers = new Map<number, number>();
+  let prevGrid = engine.getGrid();
+  for (let i = 0; i < reviewPly; i++) {
+    const mv = reviewGame.moves[i];
+    const ok = engine.play(mv) === PLAY_OK;
+    if (ok) {
+      const nextGrid = engine.getGrid();
+      for (let p = 0; p < nextGrid.length; p++) {
+        if (prevGrid[p] !== EMPTY && nextGrid[p] === EMPTY) {
+          reviewMoveNumbers.delete(p);
+        }
+      }
+      if (mv >= 0 && nextGrid[mv] !== EMPTY) {
+        reviewMoveNumbers.set(mv, i + 1);
+      }
+      prevGrid = nextGrid;
+    }
+  }
+  if (reviewShowHeatmap) {
+    requestReviewHeatmap();
+  } else {
+    reviewHeatmapTerritory = null;
+  }
+}
+
+function requestReviewHeatmap(): void {
+  if (!reviewGame) return;
+  const reqId = ++reviewHeatmapReqSeq;
+  const targetPly = reviewPly;
+  const input = {
+    size: reviewGame.size,
+    komiX2: reviewGame.komiX2,
+    captureTarget: reviewGame.captureTarget,
+    handicap: reviewGame.handicap,
+    moves: reviewGame.moves.slice(0, targetPly),
+  };
+  void engineWorker.estimateOwnership(input, 32).then(({ ownership }) => {
+    if (reqId !== reviewHeatmapReqSeq || targetPly !== reviewPly || !reviewShowHeatmap) return;
+    const terr = new Uint8Array(ownership.length);
+    for (let i = 0; i < ownership.length; i++) {
+      if (ownership[i] >= 35) terr[i] = BLACK;
+      else if (ownership[i] <= -35) terr[i] = WHITE;
+    }
+    reviewHeatmapTerritory = terr;
+    if (activeTab === 'review') render();
+  });
+}
+
+function setReviewPly(nextPly: number): void {
+  if (!reviewGame) return;
+  const clamped = Math.max(0, Math.min(reviewGame.moves.length, nextPly));
+  if (clamped === reviewPly) return;
+  reviewPly = clamped;
+  replayReviewBoard();
+  render();
+}
+
+function openReviewForGame(game: ArchivedGame, autoAnalyze = true): void {
+  reviewReqSeq++;
+  reviewHeatmapReqSeq++;
+  activeTab = 'review';
+  reviewGame = game;
+  reviewReport = null;
+  reviewAnalyzing = false;
+  reviewProgressDone = 0;
+  reviewProgressTotal = game.moves.length;
+  reviewPly = game.moves.length;
+  reviewShowHeatmap = false;
+  reviewHeatmapTerritory = null;
+  reviewCoachNotes = '';
+  reviewStatus = '';
+  replayReviewBoard();
+  render();
+  if (autoAnalyze && game.moves.length > 0) {
+    startReviewAnalysis();
+  }
+}
+
+function startReviewAnalysis(): void {
+  if (!reviewGame || reviewGame.moves.length === 0) return;
+  const game = reviewGame;
+  const seq = ++reviewReqSeq;
+  reviewAnalyzing = true;
+  reviewProgressDone = 0;
+  reviewProgressTotal = game.moves.length;
+  reviewStatus = 'Analyzing moves on this device...';
+  render();
+
+  void engineWorker
+    .analyzeGame(
+      {
+        size: game.size,
+        komiX2: game.komiX2,
+        captureTarget: game.captureTarget,
+        handicap: game.handicap,
+        moves: [...game.moves],
+      },
+      32,
+      (done, total) => {
+        if (seq !== reviewReqSeq || reviewGame !== game) return;
+        reviewProgressDone = done;
+        reviewProgressTotal = total;
+        if (activeTab === 'review') render();
+      }
+    )
+    .then((report) => {
+      if (seq !== reviewReqSeq || reviewGame !== game) return;
+      reviewReport = report;
+      reviewAnalyzing = false;
+      reviewStatus = '';
+      if (activeTab === 'review') render();
+    })
+    .catch((err) => {
+      if (seq !== reviewReqSeq || reviewGame !== game) return;
+      reviewAnalyzing = false;
+      reviewStatus = `Analysis failed: ${String(err)}`;
+      if (activeTab === 'review') render();
+    });
+}
+
+function handleSgfExport(): void {
+  if (!reviewGame) return;
+  const winnerLabel =
+    reviewGame.winner === BLACK ? 'B+' : reviewGame.winner === WHITE ? 'W+' : reviewGame.winner === 3 ? '0' : undefined;
+  const diff = Math.abs(reviewGame.blackScore - reviewGame.whiteScore);
+  const result =
+    winnerLabel && winnerLabel !== '0'
+      ? `${winnerLabel}${diff.toFixed(1).replace(/\.0$/, '')}`
+      : winnerLabel;
+  const sgf = toSgf({
+    size: reviewGame.size,
+    komiX2: reviewGame.komiX2,
+    handicap: reviewGame.handicap,
+    blackName: reviewGame.blackName ?? 'Black',
+    whiteName: reviewGame.whiteName ?? 'White',
+    result,
+    moves: reviewGame.moves,
+  });
+  const blob = new Blob([sgf], { type: 'application/x-go-sgf' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `goodtogo-${reviewGame.size}x${reviewGame.size}.sgf`;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+function handleSgfImport(): void {
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = '.sgf,text/plain';
+  input.onchange = async () => {
+    const file = input.files?.[0];
+    if (!file) return;
+    try {
+      const parsed = fromSgf(await file.text());
+      // Validate legality by replaying every move through rules.wasm.
+      engine.newGame(parsed.size, parsed.komiX2, 0);
+      if (parsed.handicap >= 2) engine.setupHandicap(parsed.handicap);
+      for (let i = 0; i < parsed.moves.length; i++) {
+        if (engine.play(parsed.moves[i]) !== PLAY_OK) {
+          throw new Error(`Illegal move at move ${i + 1}`);
+        }
+      }
+      const sc = engine.areaScore();
+      const imported: ArchivedGame = {
+        id: `sgf-${Date.now()}-${parsed.moves.length}`,
+        mode: 'shared',
+        size: parsed.size,
+        komiX2: parsed.komiX2,
+        captureTarget: 0,
+        level: 0,
+        handicap: parsed.handicap,
+        playerColor: BLACK,
+        moves: parsed.moves,
+        winner: engine.winner || (sc.black > sc.white ? BLACK : sc.white > sc.black ? WHITE : 3),
+        blackScore: sc.black,
+        whiteScore: sc.white,
+        finishedAt: Date.now(),
+        blackName: parsed.blackName ?? 'Black',
+        whiteName: parsed.whiteName ?? 'White',
+      };
+      archiveFinishedGame(state, imported);
+      saveState(state);
+      openReviewForGame(imported, true);
+    } catch (err) {
+      reviewStatus = `Could not import SGF: ${err instanceof Error ? err.message : String(err)}`;
+      render();
+    }
+  };
+  input.click();
+}
+
+function buildArchiveSection(): HTMLElement {
+  const box = el('div', 'archive-list');
+  box.appendChild(el('div', 'muted', `Recent Games (${state.gameArchive.length})`));
+  if (state.gameArchive.length === 0) {
+    box.appendChild(el('div', 'muted', 'Finish a game or import an SGF to review it here.'));
+    return box;
+  }
+  for (const g of state.gameArchive.slice(0, 10)) {
+    const winLabel = g.winner === BLACK ? 'B wins' : g.winner === WHITE ? 'W wins' : 'Draw';
+    const item = el(
+      'button',
+      `archive-item${reviewGame?.id === g.id ? ' active' : ''}`,
+      `${g.size}x${g.size} · ${g.moves.length} moves · ${winLabel} (${g.blackScore}-${g.whiteScore})`
+    );
+    item.addEventListener('click', () => openReviewForGame(g, false));
+    box.appendChild(item);
+  }
+  return box;
+}
+
+function updateReviewView(): void {
+  const { boardBox, sidePanel } = ensureBoardLayout('review');
+
+  if (!reviewGame) {
+    engine.newGame(9, 15, 0);
+    renderBoard(boardBox, {
+      size: 9,
+      grid: engine.getGrid(),
+      lastMove: -1,
+      ghostPoint: -1,
+      showHelpers: false,
+      highContrast: state.highContrast,
+      showCoords: state.showCoords,
+      disabled: true,
+      onSelectPoint: () => {},
+    });
+    const impBtn = el('button', 'btn primary', 'Import SGF');
+    impBtn.addEventListener('click', handleSgfImport);
+    sidePanel.replaceChildren(
+      el('h2', '', 'Game Review'),
+      el('p', 'muted', 'Replay finished games, inspect an evaluation graph, check accuracy, and spot key swings on device.'),
+      impBtn,
+      ...(reviewStatus ? [el('div', 'feedback-box', reviewStatus)] : []),
+      buildArchiveSection()
+    );
+    return;
+  }
+
+  replayReviewBoard();
+
+  const currentInfo: PlyAnalysis | null =
+    reviewReport && reviewPly > 0 ? reviewReport.plies[reviewPly - 1] ?? null : null;
+  const arrows: BoardArrow[] = [];
+  const pulsePoints: number[] = [];
+  if (
+    currentInfo &&
+    (currentInfo.grade === 'inaccuracy' || currentInfo.grade === 'mistake' || currentInfo.grade === 'blunder') &&
+    currentInfo.bestMove >= 0
+  ) {
+    if (currentInfo.move >= 0 && currentInfo.move !== currentInfo.bestMove) {
+      arrows.push({ from: currentInfo.move, to: currentInfo.bestMove, kind: 'best' });
+    }
+    pulsePoints.push(currentInfo.bestMove);
+  }
+
+  renderBoard(boardBox, {
+    size: engine.size,
+    grid: engine.getGrid(),
+    liberties: engine.getLiberties(),
+    territory: reviewShowHeatmap ? reviewHeatmapTerritory : null,
+    lastMove: engine.lastMove,
+    ghostPoint: -1,
+    pulsePoints,
+    arrows,
+    showHelpers: false,
+    highContrast: state.highContrast,
+    showCoords: state.showCoords,
+    showMoveNumbers: state.showMoveNumbers,
+    moveNumbers: state.showMoveNumbers ? reviewMoveNumbers : null,
+    disabled: true,
+    onSelectPoint: () => {},
+  });
+
+  const nodes: Node[] = [];
+  nodes.push(el('h2', '', `Game Review (${reviewGame.size}x${reviewGame.size})`));
+
+  // Top action buttons
+  const topActions = el('div', 'actions');
+  const analyzeBtn = el('button', 'btn primary small', reviewAnalyzing ? 'Analyzing...' : reviewReport ? 'Re-analyze' : 'Analyze Game');
+  analyzeBtn.disabled = reviewAnalyzing || reviewGame.moves.length === 0;
+  analyzeBtn.addEventListener('click', startReviewAnalysis);
+
+  const heatBtn = el('button', `pill${reviewShowHeatmap ? ' on' : ''}`, reviewShowHeatmap ? 'Territory: ON' : 'Territory');
+  heatBtn.addEventListener('click', () => {
+    reviewShowHeatmap = !reviewShowHeatmap;
+    if (reviewShowHeatmap) {
+      requestReviewHeatmap();
+    } else {
+      reviewHeatmapTerritory = null;
+    }
+    render();
+  });
+
+  const expSgfBtn = el('button', 'btn secondary small', 'Export SGF');
+  expSgfBtn.addEventListener('click', handleSgfExport);
+
+  const impSgfBtn = el('button', 'btn secondary small', 'Import SGF');
+  impSgfBtn.addEventListener('click', handleSgfImport);
+
+  topActions.append(analyzeBtn, heatBtn, expSgfBtn, impSgfBtn);
+  nodes.push(topActions);
+
+  if (reviewAnalyzing) {
+    const pct = reviewProgressTotal > 0 ? Math.round((reviewProgressDone / reviewProgressTotal) * 100) : 0;
+    const bar = el('div', 'progress-bar');
+    const fill = el('div', 'progress-fill');
+    fill.style.width = `${pct}%`;
+    bar.appendChild(fill);
+    nodes.push(el('div', 'muted', `Analyzing move ${reviewProgressDone} of ${reviewProgressTotal}...`), bar);
+  }
+
+  if (reviewStatus) {
+    nodes.push(el('div', 'feedback-box', reviewStatus));
+  }
+
+  if (reviewReport) {
+    const accRow = el('div', 'accuracy-row');
+    const accB = el('div', 'hud-card');
+    accB.append(
+      el('span', 'hud-stone is-black'),
+      el('div', 'hud-meta', `Black: ${reviewReport.accuracyBlack}% accuracy`)
+    );
+    const accW = el('div', 'hud-card');
+    accW.append(
+      el('span', 'hud-stone is-white'),
+      el('div', 'hud-meta', `White: ${reviewReport.accuracyWhite}% accuracy`)
+    );
+    accRow.append(accB, accW);
+    nodes.push(accRow);
+
+    nodes.push(
+      renderEvalGraph(reviewReport.leadCurve, reviewPly, reviewReport.topSwings, (curveIdx) => {
+        setReviewPly(curveIdx);
+      })
+    );
+  }
+
+  // Scrubber controls
+  const scrub = el('div', 'scrubber-row');
+  const firstBtn = el('button', 'btn secondary small', '|<');
+  firstBtn.disabled = reviewPly <= 0;
+  firstBtn.addEventListener('click', () => setReviewPly(0));
+
+  const prevBtn = el('button', 'btn secondary small', '<');
+  prevBtn.disabled = reviewPly <= 0;
+  prevBtn.addEventListener('click', () => setReviewPly(reviewPly - 1));
+
+  const slider = document.createElement('input');
+  slider.type = 'range';
+  slider.min = '0';
+  slider.max = String(reviewGame.moves.length);
+  slider.value = String(reviewPly);
+  slider.className = 'scrubber-slider';
+  slider.setAttribute('aria-label', 'Move number');
+  slider.addEventListener('input', () => setReviewPly(Number(slider.value)));
+
+  const nextBtn = el('button', 'btn secondary small', '>');
+  nextBtn.disabled = reviewPly >= reviewGame.moves.length;
+  nextBtn.addEventListener('click', () => setReviewPly(reviewPly + 1));
+
+  const lastBtn = el('button', 'btn secondary small', '>|');
+  lastBtn.disabled = reviewPly >= reviewGame.moves.length;
+  lastBtn.addEventListener('click', () => setReviewPly(reviewGame!.moves.length));
+
+  scrub.append(firstBtn, prevBtn, slider, nextBtn, lastBtn);
+  nodes.push(scrub);
+
+  // Move info + grade pill
+  const moveBar = el('div', 'feedback-box');
+  if (reviewPly === 0) {
+    moveBar.textContent = `Start position (0 / ${reviewGame.moves.length})`;
+  } else {
+    const mv = reviewGame.moves[reviewPly - 1];
+    const who =
+      currentInfo?.color === BLACK || (!currentInfo && (reviewGame.handicap >= 2 ? reviewPly % 2 === 0 : reviewPly % 2 === 1))
+        ? 'Black'
+        : 'White';
+    const labelSpan = el('span', '', `Move ${reviewPly}/${reviewGame.moves.length}: ${who} ${coordLabel(reviewGame.size, mv)}`);
+    moveBar.appendChild(labelSpan);
+    if (currentInfo) {
+      const meta = gradeMeta(currentInfo.grade);
+      moveBar.append(' ', el('span', `grade-pill ${meta.cls}`, meta.label));
+      if (currentInfo.swing > 0) {
+        moveBar.append(` (-${currentInfo.swing.toFixed(1)} pts)`);
+      }
+      if (
+        (currentInfo.grade === 'inaccuracy' || currentInfo.grade === 'mistake' || currentInfo.grade === 'blunder') &&
+        currentInfo.bestMove >= 0
+      ) {
+        moveBar.append(`. Best: ${coordLabel(reviewGame.size, currentInfo.bestMove)}`);
+      }
+    }
+  }
+  nodes.push(moveBar);
+
+  // Top 3 key moments
+  if (reviewReport && reviewReport.topSwings.length > 0) {
+    const swingList = el('div', 'swing-list');
+    swingList.appendChild(el('div', 'muted', 'Key Moments'));
+    for (const sw of reviewReport.topSwings) {
+      const meta = gradeMeta(sw.grade);
+      const card = el('div', 'swing-card');
+      const head = el('button', 'swing-jump');
+      const colorName = sw.color === BLACK ? 'Black' : 'White';
+      head.append(
+        el('span', `grade-pill ${meta.cls}`, meta.short),
+        ` Move ${sw.ply + 1} (${colorName} ${coordLabel(reviewReport.size, sw.move)}) · -${sw.swing.toFixed(1)} pts`
+      );
+      head.addEventListener('click', () => setReviewPly(sw.ply + 1));
+      card.appendChild(head);
+
+      const concepts = tagsToConcepts(sw.conceptFlags);
+      if (concepts.length > 0) {
+        const lesson = lessonsData.lessons.find((l) => l.id === concepts[0].lessonId);
+        if (lesson) {
+          const link = el('button', 'link-btn', `Study: ${lesson.title} ->`);
+          link.addEventListener('click', () => {
+            activeTab = 'learn';
+            startLesson(lesson);
+          });
+          card.appendChild(link);
+        }
+      }
+      swingList.appendChild(card);
+    }
+    nodes.push(swingList);
+  }
+
+  // AI Coach Review button sending real swing moments
+  if (reviewGame.captureTarget === 0 && reviewGame.moves.length > 0) {
+    const coachRow = el('div', 'actions');
+    const coachBtn = el('button', 'btn secondary small', 'AI Coach Review');
+    coachBtn.addEventListener('click', async () => {
+      reviewCoachNotes = 'Asking coach about key swings...';
+      render();
+      try {
+        const swingMoves = reviewReport?.topSwings.map((s) => ({
+          ply: s.ply,
+          leadBefore: s.leadBefore,
+          leadAfter: s.leadAfter,
+        }));
+        const res = await fetch('./api/coach/review', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            size: reviewGame!.size,
+            komiX2: reviewGame!.komiX2,
+            handicap: reviewGame!.handicap,
+            moves: reviewGame!.moves,
+            stage: 3,
+            voice: state.eli5Mode ? 'beginner' : coachVoice,
+            eli5: state.eli5Mode,
+            ...(swingMoves && swingMoves.length > 0 ? { swingMoves } : {}),
+          }),
+        });
+        const data = (await res.json()) as { ok?: boolean; label?: string; reply?: { summary: string; idea: string } };
+        if (data.ok && data.reply) {
+          reviewCoachNotes = `${data.label ?? 'Written by AI'}: ${data.reply.summary} ${data.reply.idea}`;
+        } else {
+          reviewCoachNotes = 'Coach unavailable (adults allowlist required). Use the key moments and lessons above.';
+        }
+      } catch {
+        reviewCoachNotes = 'Coach offline. Use the key moments and lessons above.';
+      }
+      render();
+    });
+    coachRow.appendChild(coachBtn);
+    nodes.push(coachRow);
+    if (reviewCoachNotes) {
+      nodes.push(el('div', 'feedback-box', reviewCoachNotes));
+    }
+  }
+
+  nodes.push(buildArchiveSection());
+  sidePanel.replaceChildren(...nodes);
+}
+
 function submitQA(questionText: string): void {
   const q = questionText.trim();
   if (!q) return;
@@ -1817,6 +2386,25 @@ async function boot(): Promise<void> {
     roomJoinCode = hashMatch[1].toUpperCase();
     activeTab = 'friend';
   }
+
+  window.addEventListener('keydown', (e: KeyboardEvent) => {
+    if (activeTab !== 'review' || !reviewGame) return;
+    const tag = (e.target as HTMLElement | null)?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      setReviewPly(reviewPly - 1);
+    } else if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      setReviewPly(reviewPly + 1);
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      setReviewPly(0);
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      setReviewPly(reviewGame.moves.length);
+    }
+  });
 
   render();
 }

@@ -2,6 +2,8 @@
 // in-thread RulesEngine when Web Workers are unavailable (e.g., Node tests).
 
 import type { EngineWorkerRequest, EngineWorkerResponse } from './engine-worker.js';
+import type { GameReviewReport } from './review-types.js';
+import { runGameAnalysis } from './review-types.ts';
 import type { RulesEngine } from './wasm.js';
 
 export interface EngineBoardInput {
@@ -15,6 +17,7 @@ export interface EngineBoardInput {
 interface PendingCall {
   resolve: (res: EngineWorkerResponse) => void;
   reject: (err: Error) => void;
+  onProgress?: (done: number, total: number) => void;
 }
 
 export class EngineWorkerClient {
@@ -32,6 +35,10 @@ export class EngineWorkerClient {
           const msg = ev.data;
           const entry = this.pending.get(msg.id);
           if (!entry) return;
+          if (msg.ok && msg.type === 'progress') {
+            entry.onProgress?.(msg.done, msg.total);
+            return;
+          }
           this.pending.delete(msg.id);
           if (msg.ok) {
             entry.resolve(msg);
@@ -69,13 +76,16 @@ export class EngineWorkerClient {
     }
   }
 
-  private send(req: Omit<EngineWorkerRequest, 'id'>): Promise<EngineWorkerResponse> {
+  private send(
+    req: Omit<EngineWorkerRequest, 'id'>,
+    onProgress?: (done: number, total: number) => void
+  ): Promise<EngineWorkerResponse> {
     if (!this.worker) {
       return Promise.reject(new Error('No worker available'));
     }
     const id = this.nextId++;
     return new Promise<EngineWorkerResponse>((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
+      this.pending.set(id, { resolve, reject, onProgress });
       this.worker!.postMessage({ ...req, id });
     });
   }
@@ -123,6 +133,24 @@ export class EngineWorkerClient {
     }
     this.replayFallback(input);
     return this.fallback.estimateOwnership(playouts, seed);
+  }
+
+  async analyzeGame(
+    input: EngineBoardInput,
+    playouts = 48,
+    onProgress?: (done: number, total: number) => void
+  ): Promise<GameReviewReport> {
+    if (this.worker) {
+      try {
+        const res = await this.send({ ...input, type: 'analyzeGame', playouts }, onProgress);
+        if (res.ok && res.type === 'analyzeGame') {
+          return res.report;
+        }
+      } catch {
+        // Fall through to in-thread fallback
+      }
+    }
+    return runGameAnalysis(this.fallback, input, playouts, onProgress);
   }
 
   dispose(): void {
