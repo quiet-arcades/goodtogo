@@ -963,6 +963,15 @@ function mountChrome(root: HTMLElement): void {
       aiRequestSeq++;
       aiThinking = false;
       lastCaptured = [];
+      reviewReqSeq++;
+      reviewHeatmapReqSeq++;
+      reviewGame = null;
+      reviewReport = null;
+      reviewAnalyzing = false;
+      reviewShowHeatmap = false;
+      reviewHeatmapTerritory = null;
+      reviewCoachNotes = '';
+      reviewStatus = '';
       state = clearAllState();
       currentGame = null;
       currentLesson = null;
@@ -1822,11 +1831,6 @@ function replayReviewBoard(): void {
       prevGrid = nextGrid;
     }
   }
-  if (reviewShowHeatmap) {
-    requestReviewHeatmap();
-  } else {
-    reviewHeatmapTerritory = null;
-  }
 }
 
 function requestReviewHeatmap(): void {
@@ -1858,6 +1862,10 @@ function setReviewPly(nextPly: number): void {
   if (clamped === reviewPly) return;
   reviewPly = clamped;
   replayReviewBoard();
+  if (reviewShowHeatmap) {
+    reviewHeatmapTerritory = null;
+    requestReviewHeatmap();
+  }
   render();
 }
 
@@ -2095,6 +2103,7 @@ function updateReviewView(): void {
     if (reviewShowHeatmap) {
       requestReviewHeatmap();
     } else {
+      reviewHeatmapReqSeq++;
       reviewHeatmapTerritory = null;
     }
     render();
