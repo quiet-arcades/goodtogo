@@ -17,6 +17,7 @@ var (
 	lastWhiteX2           int32
 	lastAnalysisWinRateBp int32
 	lastAnalysisLeadX2    int32
+	lastSolveReply        int32 = engine.NoMove
 )
 
 func ensureBoard() {
@@ -206,4 +207,17 @@ func gtg_analysis_winrate_bp() int32 {
 //export gtg_analysis_lead_x2
 func gtg_analysis_lead_x2() int32 {
 	return lastAnalysisLeadX2
+}
+
+//export gtg_solve_step
+func gtg_solve_step(playerMove, goal, targetPoint, maxDepth, regionRadius int32) int32 {
+	ensureBoard()
+	status, reply := engine.SolveStep(board, int(playerMove), int(goal), int(targetPoint), int(maxDepth), int(regionRadius))
+	lastSolveReply = int32(reply)
+	return int32(status)
+}
+
+//export gtg_solve_reply
+func gtg_solve_reply() int32 {
+	return lastSolveReply
 }

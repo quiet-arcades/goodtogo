@@ -1,5 +1,6 @@
 import { BoardArrow, CapturedStone, renderBoard } from './board.js';
 import { EngineWorkerClient } from './engine-client.js';
+import { MOTIFS, computeMotifMastery, statusLabel } from './mastery.js';
 import { QUICK_QUESTIONS, answerQuestion } from './qa.js';
 import type { GameReviewReport, PlyAnalysis } from './review-types.js';
 import { gradeMeta, renderEvalGraph } from './review-ui.js';
@@ -26,6 +27,8 @@ import {
   PLAY_SUICIDE,
   PLAY_SUPERKO,
   RulesEngine,
+  SOLVE_CONTINUE,
+  SOLVE_SOLVED,
   WARN_CAPTURE,
   WARN_FILL_OWN_EYE,
   WARN_PUT_IN_ATARI,
@@ -48,6 +51,9 @@ interface LessonProblem {
   goal: 'play' | 'reduce_to_one' | 'capture_target' | 'save_target' | 'pass';
   targetPoint: number;
   acceptedMoves: number[];
+  maxDepth?: number;
+  multiMove?: boolean;
+  motif?: string;
   prompt: string;
   hint: string;
 }
@@ -80,7 +86,7 @@ interface LessonsPayload {
 
 interface BankProblem extends LessonProblem {
   id: string;
-  category: 'capture' | 'escape' | 'tactics';
+  category: 'capture' | 'escape' | 'tactics' | 'life_death';
   level: number;
   source: string;
 }
@@ -131,9 +137,20 @@ let demoTimer: number | null = null;
 let lessonFeedback = '';
 
 // Problems tab state
-let problemFilter: 'all' | 'capture' | 'escape' | 'tactics' | 'due' = 'all';
+type ProblemFilter = 'all' | 'capture' | 'escape' | 'tactics' | 'life_death' | 'multi' | 'due';
+let problemFilter: ProblemFilter = 'all';
+let problemMotifFilter: string | null = null;
 let activeBankProblem: BankProblem | null = null;
 let bankFeedback = '';
+
+// Interactive multi-move puzzle & refutation state (Sprint 3)
+let puzzleReqSeq = 0;
+let puzzleBusy = false;
+let puzzleRemainingDepth = 3;
+let puzzleRefutationMove = -1;
+let puzzleWrongMove = -1;
+let puzzleInRefutation = false;
+let puzzleCaptured: CapturedStone[] = [];
 
 // Play state (computer & shared)
 let currentGame: SavedGame | null = null;
@@ -642,7 +659,38 @@ function setupLessonDemo(lesson: Lesson): void {
   }
 }
 
+function resetPuzzleInteraction(prob: LessonProblem | null): void {
+  puzzleReqSeq++;
+  puzzleBusy = false;
+  puzzleRemainingDepth = prob?.maxDepth ?? 3;
+  puzzleRefutationMove = -1;
+  puzzleWrongMove = -1;
+  puzzleInRefutation = false;
+  puzzleCaptured = [];
+}
+
+function playPuzzleStone(idx: number): number {
+  const activeColor = engine.turn;
+  const beforeGrid = engine.getGrid();
+  const prevCaps = engine.captures(activeColor);
+  const res = engine.play(idx);
+  if (res === PLAY_OK) {
+    const afterGrid = engine.getGrid();
+    puzzleCaptured = diffCaptured(beforeGrid, afterGrid);
+    const capturedCount = engine.captures(activeColor) - prevCaps;
+    if (idx === PASS_POINT) {
+      playPassChime(state.soundOn);
+    } else if (capturedCount > 0) {
+      playCaptureClick(state.soundOn, capturedCount);
+    } else {
+      playStoneClick(state.soundOn);
+    }
+  }
+  return res;
+}
+
 function setupProblem(prob: LessonProblem): void {
+  resetPuzzleInteraction(prob);
   engine.newGame(prob.size, 15, 0);
   for (const [idx, color] of prob.stones) {
     engine.setStone(idx, color);
@@ -653,8 +701,32 @@ function setupProblem(prob: LessonProblem): void {
   speakText(prob.prompt, state.speechOn);
 }
 
+function finishLessonProblem(): void {
+  if (!currentLesson) return;
+  if (problemIndex + 1 < currentLesson.problems.length) {
+    lessonFeedback = 'Great job! Next problem...';
+    const seq = ++puzzleReqSeq;
+    puzzleBusy = true;
+    render();
+    window.setTimeout(() => {
+      if (seq !== puzzleReqSeq || learnPhase !== 'problem' || !currentLesson) return;
+      problemIndex++;
+      setupProblem(currentLesson.problems[problemIndex]);
+      render();
+    }, 850);
+  } else {
+    if (!state.completedLessons.includes(currentLesson.id)) {
+      state.completedLessons.push(currentLesson.id);
+      saveState(state);
+    }
+    lessonFeedback = `Lesson complete! You finished "${currentLesson.title}".`;
+    speakText(lessonFeedback, state.speechOn);
+    render();
+  }
+}
+
 function handleProblemMove(idx: number): void {
-  if (!currentLesson || learnPhase !== 'problem') return;
+  if (!currentLesson || learnPhase !== 'problem' || puzzleBusy || puzzleInRefutation) return;
   const prob = currentLesson.problems[problemIndex];
   if (!prob) return;
 
@@ -665,34 +737,69 @@ function handleProblemMove(idx: number): void {
     return;
   }
 
-  let solved = prob.acceptedMoves.includes(idx);
-  if (!solved && prob.goal === 'capture_target') {
-    solved = engine.solve(idx, GOAL_CAPTURE_TARGET, prob.targetPoint, 3, 2);
-  } else if (!solved && prob.goal === 'save_target') {
-    solved = engine.solve(idx, GOAL_SAVE_TARGET, prob.targetPoint, 3, 2);
-  }
+  // Solver-backed multi-move check for capture_target / save_target
+  if (prob.goal === 'capture_target' || prob.goal === 'save_target') {
+    const goalCode = prob.goal === 'capture_target' ? GOAL_CAPTURE_TARGET : GOAL_SAVE_TARGET;
+    const { status, replyMove } = engine.solveStep(idx, goalCode, prob.targetPoint, puzzleRemainingDepth, 2);
 
-  if (solved) {
-    engine.play(idx);
-    playPassChime(state.soundOn);
-    if (problemIndex + 1 < currentLesson.problems.length) {
-      lessonFeedback = 'Great job! Next problem...';
+    if (status === SOLVE_SOLVED) {
+      playPuzzleStone(idx);
+      playPassChime(state.soundOn);
+      finishLessonProblem();
+      return;
+    }
+
+    if (status === SOLVE_CONTINUE && replyMove >= 0) {
+      playPuzzleStone(idx);
+      const seq = ++puzzleReqSeq;
+      puzzleBusy = true;
+      lessonFeedback = 'Good move! Opponent responds...';
       render();
       window.setTimeout(() => {
-        if (learnPhase !== 'problem' || !currentLesson) return;
-        problemIndex++;
-        setupProblem(currentLesson.problems[problemIndex]);
+        if (seq !== puzzleReqSeq || learnPhase !== 'problem' || !currentLesson) return;
+        playPuzzleStone(replyMove);
+        puzzleRemainingDepth = Math.max(1, puzzleRemainingDepth - 2);
+        puzzleBusy = false;
+        lessonFeedback = `Opponent played ${coordLabel(prob.size, replyMove)}. Finish the sequence!`;
         render();
-      }, 850);
-    } else {
-      if (!state.completedLessons.includes(currentLesson.id)) {
-        state.completedLessons.push(currentLesson.id);
-        saveState(state);
-      }
-      lessonFeedback = `Lesson complete! You finished "${currentLesson.title}".`;
-      speakText(lessonFeedback, state.speechOn);
-      render();
+      }, 320);
+      return;
     }
+
+    // Wrong move: play opponent refutation if available
+    if (replyMove >= 0 && engine.isLegal(idx) === PLAY_OK) {
+      playPuzzleStone(idx);
+      const seq = ++puzzleReqSeq;
+      puzzleBusy = true;
+      puzzleWrongMove = idx;
+      lessonFeedback = 'Wait - watch how the opponent answers...';
+      render();
+      window.setTimeout(() => {
+        if (seq !== puzzleReqSeq || learnPhase !== 'problem' || !currentLesson) return;
+        if (engine.isLegal(replyMove) === PLAY_OK) {
+          playPuzzleStone(replyMove);
+          puzzleRefutationMove = replyMove;
+        }
+        puzzleInRefutation = true;
+        puzzleBusy = false;
+        lessonFeedback = `Not quite - opponent answered at ${coordLabel(prob.size, replyMove)}. ${prob.hint}`;
+        speakText(lessonFeedback, state.speechOn);
+        render();
+      }, 320);
+      return;
+    }
+
+    lessonFeedback = `Not quite — ${prob.hint}`;
+    speakText(lessonFeedback, state.speechOn);
+    render();
+    return;
+  }
+
+  // Non-solver goals (play, reduce_to_one, pass)
+  if (prob.acceptedMoves.includes(idx)) {
+    playPuzzleStone(idx);
+    playPassChime(state.soundOn);
+    finishLessonProblem();
   } else {
     lessonFeedback = `Not quite — ${prob.hint}`;
     speakText(lessonFeedback, state.speechOn);
@@ -720,6 +827,7 @@ function getDueProblemIds(now = Date.now()): string[] {
 }
 
 function openBankProblem(prob: BankProblem): void {
+  resetPuzzleInteraction(prob);
   activeBankProblem = prob;
   engine.newGame(prob.size, 15, 0);
   for (const [idx, color] of prob.stones) {
@@ -732,8 +840,42 @@ function openBankProblem(prob: BankProblem): void {
   render();
 }
 
+function getFilteredProblems(): BankProblem[] {
+  const dueIds = getDueProblemIds();
+  if (problemMotifFilter) {
+    const def = MOTIFS.find((m) => m.id === problemMotifFilter);
+    if (def) {
+      const matched = problemsData.problems.filter((p) =>
+        p.motif ? def.problemMotifs.includes(p.motif) : p.category === def.problemFilter
+      );
+      if (matched.length > 0) return matched;
+    }
+  }
+  if (problemFilter === 'due') {
+    return problemsData.problems.filter((p) => dueIds.includes(p.id));
+  }
+  if (problemFilter === 'multi') {
+    return problemsData.problems.filter((p) => Boolean(p.multiMove));
+  }
+  if (problemFilter === 'all') {
+    return problemsData.problems;
+  }
+  return problemsData.problems.filter((p) => p.category === problemFilter);
+}
+
+function scheduleBankReview(probId: string): number {
+  const prev = state.problemReviews[probId]?.intervalDays ?? 0;
+  const nextDays = prev === 0 ? 1 : prev === 1 ? 3 : 7;
+  state.problemReviews[probId] = {
+    intervalDays: nextDays,
+    dueAt: Date.now() + nextDays * DAY_MS,
+  };
+  saveState(state);
+  return nextDays;
+}
+
 function handleBankProblemMove(idx: number): void {
-  if (!activeBankProblem) return;
+  if (!activeBankProblem || puzzleBusy || puzzleInRefutation) return;
   const prob = activeBankProblem;
   if (engine.isLegal(idx) !== PLAY_OK) {
     playIllegalTap(state.soundOn);
@@ -742,15 +884,11 @@ function handleBankProblemMove(idx: number): void {
     return;
   }
 
-  let solved = prob.acceptedMoves.includes(idx);
-  if (!solved && prob.goal === 'capture_target') {
-    solved = engine.solve(idx, GOAL_CAPTURE_TARGET, prob.targetPoint, 3, 2);
-  } else if (!solved && prob.goal === 'save_target') {
-    solved = engine.solve(idx, GOAL_SAVE_TARGET, prob.targetPoint, 3, 2);
-  }
+  const goalCode = prob.goal === 'capture_target' ? GOAL_CAPTURE_TARGET : GOAL_SAVE_TARGET;
+  const { status, replyMove } = engine.solveStep(idx, goalCode, prob.targetPoint, puzzleRemainingDepth, 2);
 
-  if (solved) {
-    engine.play(idx);
+  if (status === SOLVE_SOLVED) {
+    playPuzzleStone(idx);
     playPassChime(state.soundOn);
     if (!state.solvedProblems.includes(prob.id)) {
       state.solvedProblems.push(prob.id);
@@ -760,18 +898,52 @@ function handleBankProblemMove(idx: number): void {
     bankFeedback = 'Solved! Pick another problem or tap Next.';
     speakText('Solved!', state.speechOn);
     render();
-  } else {
-    const prev = state.problemReviews[prob.id]?.intervalDays ?? 0;
-    const nextDays = prev === 0 ? 1 : prev === 1 ? 3 : 7;
-    state.problemReviews[prob.id] = {
-      intervalDays: nextDays,
-      dueAt: Date.now() + nextDays * DAY_MS,
-    };
-    saveState(state);
-    bankFeedback = `Not quite (scheduled to review in ${nextDays} day${nextDays === 1 ? '' : 's'}) — ${prob.hint}`;
-    speakText(prob.hint, state.speechOn);
-    render();
+    return;
   }
+
+  if (status === SOLVE_CONTINUE && replyMove >= 0) {
+    playPuzzleStone(idx);
+    const seq = ++puzzleReqSeq;
+    puzzleBusy = true;
+    bankFeedback = 'Good move! Opponent responds...';
+    render();
+    window.setTimeout(() => {
+      if (seq !== puzzleReqSeq || activeBankProblem?.id !== prob.id) return;
+      playPuzzleStone(replyMove);
+      puzzleRemainingDepth = Math.max(1, puzzleRemainingDepth - 2);
+      puzzleBusy = false;
+      bankFeedback = `Opponent played ${coordLabel(prob.size, replyMove)}. Finish the sequence!`;
+      render();
+    }, 320);
+    return;
+  }
+
+  const nextDays = scheduleBankReview(prob.id);
+  if (replyMove >= 0) {
+    playPuzzleStone(idx);
+    const seq = ++puzzleReqSeq;
+    puzzleBusy = true;
+    puzzleWrongMove = idx;
+    bankFeedback = 'Wait - watch how the opponent answers...';
+    render();
+    window.setTimeout(() => {
+      if (seq !== puzzleReqSeq || activeBankProblem?.id !== prob.id) return;
+      if (engine.isLegal(replyMove) === PLAY_OK) {
+        playPuzzleStone(replyMove);
+        puzzleRefutationMove = replyMove;
+      }
+      puzzleInRefutation = true;
+      puzzleBusy = false;
+      bankFeedback = `Not quite - opponent answered at ${coordLabel(prob.size, replyMove)} (review in ${nextDays}d). ${prob.hint}`;
+      speakText(prob.hint, state.speechOn);
+      render();
+    }, 320);
+    return;
+  }
+
+  bankFeedback = `Not quite (scheduled to review in ${nextDays} day${nextDays === 1 ? '' : 's'}) — ${prob.hint}`;
+  speakText(prob.hint, state.speechOn);
+  render();
 }
 
 // --- Rendering ---
@@ -809,6 +981,7 @@ function mountChrome(root: HTMLElement): void {
     btn.addEventListener('click', () => {
       clearDemoTimer();
       stopSpeech();
+      resetPuzzleInteraction(null);
       aiRequestSeq++;
       aiThinking = false;
       lastCaptured = [];
@@ -972,6 +1145,7 @@ function mountChrome(root: HTMLElement): void {
       reviewHeatmapTerritory = null;
       reviewCoachNotes = '';
       reviewStatus = '';
+      resetPuzzleInteraction(null);
       state = clearAllState();
       currentGame = null;
       currentLesson = null;
@@ -1168,6 +1342,55 @@ function renderLearnList(): HTMLElement {
     );
     wrap.appendChild(intro);
 
+    // Calm Skill / Motif Mastery overview (Sprint 3)
+    const masteryCard = el('section', 'stage-card');
+    masteryCard.append(
+      el('h2', '', 'Skill & Motif Mastery'),
+      el('p', 'muted', 'Quietly track which Go ideas feel familiar. No streaks or timers.')
+    );
+    const masteryGrid = el('div', 'mastery-grid');
+    const items = computeMotifMastery(problemsData.problems, state.solvedProblems, state.completedLessons);
+    for (const m of items) {
+      const tile = el('div', `mastery-tile status-${m.status}`);
+      const head = el('div', 'mastery-head');
+      head.append(
+        el('div', 'lesson-title', m.motif.label),
+        el('span', `mastery-status status-${m.status}`, statusLabel(m.status))
+      );
+      const bar = el('div', 'mastery-bar');
+      const fill = el('div', `mastery-bar-fill status-${m.status}`);
+      fill.style.width = `${m.progressPct}%`;
+      bar.appendChild(fill);
+      const counts = el(
+        'div',
+        'muted',
+        `Lessons ${m.lessonsDone}/${m.lessonsTotal} · Puzzles ${m.solvedCount}/${m.totalCount}`
+      );
+      const links = el('div', 'actions');
+      if (m.nextLessonId) {
+        const lObj = lessonsData.lessons.find((l) => l.id === m.nextLessonId);
+        if (lObj) {
+          const lBtn = el('button', 'link-btn', lObj.title);
+          lBtn.addEventListener('click', () => startLesson(lObj));
+          links.appendChild(lBtn);
+        }
+      }
+      const pBtn = el('button', 'link-btn', 'Practice puzzles');
+      pBtn.addEventListener('click', () => {
+        problemFilter = m.motif.problemFilter;
+        problemMotifFilter = m.motif.id;
+        activeTab = 'problems';
+        const pool = getFilteredProblems();
+        const first = pool.find((p) => !state.solvedProblems.includes(p.id)) ?? pool[0] ?? getDailyProblem();
+        openBankProblem(first);
+      });
+      links.appendChild(pBtn);
+      tile.append(head, el('div', 'lesson-summary', m.motif.description), bar, counts, links);
+      masteryGrid.appendChild(tile);
+    }
+    masteryCard.appendChild(masteryGrid);
+    wrap.appendChild(masteryCard);
+
     for (const stage of lessonsData.stages) {
       const sec = el('section', 'stage-card');
       sec.append(el('h2', '', stage.title), el('p', 'muted', `${stage.subtitle} — ${stage.gate}`));
@@ -1191,9 +1414,16 @@ function renderLearnList(): HTMLElement {
 function updateLearnBoard(): void {
   if (!currentLesson) return;
   const { boardBox, sidePanel } = ensureBoardLayout('learn-board');
+  const prob = learnPhase === 'problem' ? currentLesson.problems[problemIndex] : null;
   const pulse =
-    learnPhase === 'problem' && currentLesson.problems[problemIndex].targetPoint >= 0
-      ? [currentLesson.problems[problemIndex].targetPoint]
+    puzzleInRefutation && puzzleRefutationMove >= 0
+      ? [puzzleRefutationMove]
+      : prob && prob.targetPoint >= 0
+      ? [prob.targetPoint]
+      : [];
+  const arrows: BoardArrow[] =
+    puzzleInRefutation && puzzleRefutationMove >= 0 && puzzleWrongMove >= 0 && puzzleWrongMove !== puzzleRefutationMove
+      ? [{ from: puzzleWrongMove, to: puzzleRefutationMove, kind: 'hint' }]
       : [];
 
   renderBoard(boardBox, {
@@ -1204,10 +1434,12 @@ function updateLearnBoard(): void {
     ghostPoint: -1,
     turn: engine.turn,
     pulsePoints: pulse,
+    arrows,
+    capturedPoints: puzzleCaptured,
     showHelpers: state.eli5Mode || currentLesson.stage === 1,
     highContrast: state.highContrast,
     showCoords: state.showCoords,
-    disabled: learnPhase === 'demo',
+    disabled: learnPhase === 'demo' || puzzleBusy || puzzleInRefutation,
     onSelectPoint: handleProblemMove,
   });
 
@@ -1216,6 +1448,7 @@ function updateLearnBoard(): void {
   backBtn.addEventListener('click', () => {
     clearDemoTimer();
     stopSpeech();
+    resetPuzzleInteraction(null);
     learnPhase = 'list';
     render();
   });
@@ -1241,11 +1474,21 @@ function updateLearnBoard(): void {
       render();
     });
     actions.append(replayBtn, tryBtn);
-  } else {
-    const prob = currentLesson.problems[problemIndex];
-    nodes.push(el('div', 'muted', `Problem ${problemIndex + 1} of ${currentLesson.problems.length}`));
+  } else if (prob) {
+    const metaRow = el('div', 'muted', `Problem ${problemIndex + 1} of ${currentLesson.problems.length}`);
+    if (prob.multiMove) {
+      metaRow.append(' ', el('span', 'puzzle-badge', 'Multi-move'));
+    }
+    nodes.push(metaRow);
 
-    if (prob.goal === 'pass') {
+    if (puzzleInRefutation) {
+      const retryBtn = el('button', 'btn primary', 'Retry');
+      retryBtn.addEventListener('click', () => {
+        setupProblem(prob);
+        render();
+      });
+      actions.appendChild(retryBtn);
+    } else if (prob.goal === 'pass') {
       const passBtn = el('button', 'btn primary', 'Pass');
       passBtn.addEventListener('click', () => handleProblemMove(PASS_POINT));
       actions.appendChild(passBtn);
@@ -1273,6 +1516,16 @@ function updateLearnBoard(): void {
 function updateProblemsView(): void {
   const { boardBox, sidePanel } = ensureBoardLayout('problems');
   const prob = activeBankProblem ?? getDailyProblem();
+  const pulse =
+    puzzleInRefutation && puzzleRefutationMove >= 0
+      ? [puzzleRefutationMove]
+      : prob.targetPoint >= 0
+      ? [prob.targetPoint]
+      : [];
+  const arrows: BoardArrow[] =
+    puzzleInRefutation && puzzleRefutationMove >= 0 && puzzleWrongMove >= 0 && puzzleWrongMove !== puzzleRefutationMove
+      ? [{ from: puzzleWrongMove, to: puzzleRefutationMove, kind: 'hint' }]
+      : [];
 
   renderBoard(boardBox, {
     size: engine.size,
@@ -1281,10 +1534,13 @@ function updateProblemsView(): void {
     lastMove: engine.lastMove,
     ghostPoint: -1,
     turn: engine.turn,
-    pulsePoints: prob.targetPoint >= 0 ? [prob.targetPoint] : [],
+    pulsePoints: pulse,
+    arrows,
+    capturedPoints: puzzleCaptured,
     showHelpers: state.eli5Mode,
     highContrast: state.highContrast,
     showCoords: state.showCoords,
+    disabled: puzzleBusy || puzzleInRefutation,
     onSelectPoint: handleBankProblemMove,
   });
 
@@ -1292,24 +1548,30 @@ function updateProblemsView(): void {
   const dueIds = getDueProblemIds();
   const daily = getDailyProblem();
 
+  const heading = el('h2', '', `Problem ${prob.id.toUpperCase()} (${prob.category.replace('_', ' ')}, Level ${prob.level})`);
+  if (prob.multiMove) {
+    heading.append(' ', el('span', 'puzzle-badge', 'Multi-move'));
+  }
+
   nodes.push(
-    el('h2', '', `Problem ${prob.id.toUpperCase()} (${prob.category}, Level ${prob.level})`),
+    heading,
     el('div', 'muted', `Solved ${state.solvedProblems.length}/${problemsData.problems.length} · Due for review: ${dueIds.length}`),
     el('div', 'feedback-box', bankFeedback || prob.prompt)
   );
 
   const actions = el('div', 'actions');
+  if (puzzleInRefutation) {
+    const retryBtn = el('button', 'btn primary', 'Retry');
+    retryBtn.addEventListener('click', () => openBankProblem(prob));
+    actions.appendChild(retryBtn);
+  }
+
   const dailyBtn = el('button', 'btn secondary small', `Daily (${daily.id})`);
   dailyBtn.addEventListener('click', () => openBankProblem(daily));
 
-  const nextBtn = el('button', 'btn primary', 'Next problem →');
+  const nextBtn = el('button', puzzleInRefutation ? 'btn secondary' : 'btn primary', 'Next problem →');
   nextBtn.addEventListener('click', () => {
-    const pool =
-      problemFilter === 'due'
-        ? problemsData.problems.filter((p) => dueIds.includes(p.id))
-        : problemFilter === 'all'
-        ? problemsData.problems
-        : problemsData.problems.filter((p) => p.category === problemFilter);
+    const pool = getFilteredProblems();
     const list = pool.length > 0 ? pool : problemsData.problems;
     const curIdx = list.findIndex((p) => p.id === prob.id);
     openBankProblem(list[(curIdx + 1) % list.length]);
@@ -1359,15 +1621,42 @@ function updateProblemsView(): void {
   actions.append(dailyBtn, hintBtn, resetBtn, explainBtn, nextBtn);
   nodes.push(actions);
 
+  if (problemMotifFilter) {
+    const mDef = MOTIFS.find((m) => m.id === problemMotifFilter);
+    if (mDef) {
+      const chip = el('button', 'pill on', `Motif: ${mDef.label} ×`);
+      chip.addEventListener('click', () => {
+        problemMotifFilter = null;
+        render();
+      });
+      nodes.push(chip);
+    }
+  }
+
   const filters = el('div', 'presets');
-  (['all', 'capture', 'escape', 'tactics', 'due'] as const).forEach((f) => {
-    const b = el('button', `btn secondary small ${problemFilter === f ? 'primary' : ''}`, f === 'due' ? `Due (${dueIds.length})` : f);
+  const filterItems: [ProblemFilter, string][] = [
+    ['all', 'All'],
+    ['capture', 'Capture'],
+    ['escape', 'Escape'],
+    ['tactics', 'Tactics'],
+    ['life_death', 'Life & Death'],
+    ['multi', 'Multi-move'],
+    ['due', `Due (${dueIds.length})`],
+  ];
+  for (const [f, label] of filterItems) {
+    const b = el('button', `btn secondary small ${problemFilter === f && !problemMotifFilter ? 'primary' : ''}`, label);
     b.addEventListener('click', () => {
       problemFilter = f;
+      problemMotifFilter = null;
+      const pool = getFilteredProblems();
+      if (pool.length > 0 && !pool.some((p) => p.id === prob.id)) {
+        openBankProblem(pool[0]);
+        return;
+      }
       render();
     });
     filters.appendChild(b);
-  });
+  }
   nodes.push(filters);
 
   sidePanel.replaceChildren(...nodes);
