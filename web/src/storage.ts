@@ -14,6 +14,24 @@ export interface SavedGame {
   updatedAt: number;
 }
 
+export interface ArchivedGame {
+  id: string;
+  mode: 'computer' | 'shared';
+  size: number;
+  komiX2: number;
+  captureTarget: number;
+  level: number;
+  handicap: number;
+  playerColor: number;
+  moves: number[];
+  winner: number; // 1 = Black, 2 = White, 3 = Draw
+  blackScore: number;
+  whiteScore: number;
+  finishedAt: number;
+  blackName?: string;
+  whiteName?: string;
+}
+
 export interface ProblemReview {
   dueAt: number;
   intervalDays: number;
@@ -35,9 +53,11 @@ export interface UserState {
   solvedProblems: string[];
   problemReviews: Record<string, ProblemReview>;
   savedGame: SavedGame | null;
+  gameArchive: ArchivedGame[];
 }
 
 const STORAGE_KEY = 'goodtogo.state.v1';
+const MAX_ARCHIVE_GAMES = 30;
 
 export function defaultState(): UserState {
   return {
@@ -56,7 +76,15 @@ export function defaultState(): UserState {
     solvedProblems: [],
     problemReviews: {},
     savedGame: null,
+    gameArchive: [],
   };
+}
+
+export function archiveFinishedGame(state: UserState, game: ArchivedGame): UserState {
+  const existing = Array.isArray(state.gameArchive) ? state.gameArchive : [];
+  const filtered = existing.filter((g) => g.id !== game.id);
+  state.gameArchive = [game, ...filtered].slice(0, MAX_ARCHIVE_GAMES);
+  return state;
 }
 
 export function loadState(): UserState {

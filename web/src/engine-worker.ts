@@ -1,11 +1,12 @@
-// Web Worker hosting the compiled TinyGo rules.wasm module so heavy AI and
-// ownership playouts never block the main UI thread.
+// Web Worker hosting the compiled TinyGo rules.wasm module so heavy AI,
+// ownership playouts, and game review analysis never block the main UI thread.
 
 import { RulesEngine } from './wasm.js';
+import { runGameAnalysis, type GameReviewReport } from './review-types.js';
 
 export interface EngineWorkerRequest {
   id: number;
-  type: 'chooseMove' | 'chooseMoveGTG' | 'estimateOwnership';
+  type: 'chooseMove' | 'chooseMoveGTG' | 'estimateOwnership' | 'analyzeGame';
   size: number;
   komiX2: number;
   captureTarget: number;
@@ -19,6 +20,8 @@ export interface EngineWorkerRequest {
 export type EngineWorkerResponse =
   | { id: number; ok: true; type: 'chooseMove' | 'chooseMoveGTG'; move: number }
   | { id: number; ok: true; type: 'estimateOwnership'; lead: number; ownership: Int8Array }
+  | { id: number; ok: true; type: 'progress'; done: number; total: number }
+  | { id: number; ok: true; type: 'analyzeGame'; report: GameReviewReport }
   | { id: number; ok: false; error: string };
 
 interface WorkerScope {
@@ -52,6 +55,26 @@ scope.onmessage = async (ev) => {
   const req = ev.data;
   try {
     const engine = await getEngine();
+
+    if (req.type === 'analyzeGame') {
+      const report = runGameAnalysis(
+        engine,
+        {
+          size: req.size,
+          komiX2: req.komiX2,
+          captureTarget: req.captureTarget,
+          handicap: req.handicap,
+          moves: req.moves,
+        },
+        req.playouts ?? 48,
+        (done, total) => {
+          scope.postMessage({ id: req.id, ok: true, type: 'progress', done, total });
+        }
+      );
+      scope.postMessage({ id: req.id, ok: true, type: 'analyzeGame', report });
+      return;
+    }
+
     replayBoard(engine, req);
 
     if (req.type === 'chooseMove') {

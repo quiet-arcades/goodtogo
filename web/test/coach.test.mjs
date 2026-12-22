@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { BudgetTracker } from '../../worker/src/budget.ts';
 import { filterCoachReply } from '../../worker/src/filter.ts';
+import { buildGeminiRequest, parseGeminiInteraction } from '../../worker/src/gemini.ts';
 
 const root = resolve(import.meta.dirname, '..', '..');
 
@@ -64,4 +65,58 @@ test('BudgetTracker enforces monthly cap, daily cap, and 2-minute stale reservat
   // After 2+ minutes, 495 + 5 = 500 spent; another 1-cent reservation exceeds 500
   const overCap = b.reserve('user-c', 'explain', 1, now + 20_000 + 125_000);
   assert.equal(overCap.ok, false);
+});
+
+test('buildGeminiRequest uses Interactions API with header auth and minimal thinking', () => {
+  const fakeKey = 'test-fake-key-do-not-leak';
+  const { url, init } = buildGeminiRequest(fakeKey, 'Coach prompt');
+
+  assert.equal(url, 'https://generativelanguage.googleapis.com/v1/interactions');
+  assert.equal(url.includes('?key='), false);
+  assert.equal(url.includes(fakeKey), false);
+  assert.equal(init.method, 'POST');
+  assert.equal(init.headers['Content-Type'], 'application/json');
+  assert.equal(init.headers['x-goog-api-key'], fakeKey);
+  assert.equal(init.headers['Api-Revision'], '2026-05-20');
+
+  const body = JSON.parse(init.body);
+  assert.equal(body.model, 'gemini-3.5-flash-lite');
+  assert.equal(body.store, false);
+  assert.equal(body.input, 'Coach prompt');
+  assert.equal(body.generation_config.thinking_level, 'minimal');
+  assert.equal(body.generation_config.max_output_tokens, 512);
+  assert.equal(body.response_format.type, 'text');
+  assert.equal(body.response_format.mime_type, 'application/json');
+  assert.deepEqual(body.response_format.schema.required, ['summary', 'concept', 'idea']);
+});
+
+test('parseGeminiInteraction extracts JSON from last model_output step and handles invalid payloads', () => {
+  const payload = {
+    steps: [
+      { type: 'thought', signature: 'sig-1', summary: 'Considering the position.' },
+      {
+        type: 'model_output',
+        content: [
+          { type: 'text', text: '{"summary":"Stone at {p1} is in atari.",' },
+          { type: 'text', text: '"concept":"atari","idea":"Extend from {p1}."}' },
+        ],
+      },
+    ],
+  };
+  assert.deepEqual(parseGeminiInteraction(payload), {
+    summary: 'Stone at {p1} is in atari.',
+    concept: 'atari',
+    idea: 'Extend from {p1}.',
+  });
+
+  assert.equal(parseGeminiInteraction(null), null);
+  assert.equal(parseGeminiInteraction({ steps: [] }), null);
+  assert.equal(
+    parseGeminiInteraction({ steps: [{ type: 'model_output', content: [{ type: 'text', text: '' }] }] }),
+    null
+  );
+  assert.equal(
+    parseGeminiInteraction({ steps: [{ type: 'model_output', content: [{ type: 'text', text: '{broken json' }] }] }),
+    null
+  );
 });

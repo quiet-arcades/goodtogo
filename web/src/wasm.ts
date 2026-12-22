@@ -66,6 +66,9 @@ export interface RulesExports {
   gtg_score_with_dead_black_x2(): number;
   gtg_detect_coach_tags(idx: number): number;
   gtg_resume_after_pass(nextTurn: number): void;
+  gtg_analyze_position(playouts: number, seed: number): number;
+  gtg_analysis_winrate_bp(): number;
+  gtg_analysis_lead_x2(): number;
 }
 
 export class RulesEngine {
@@ -220,6 +223,16 @@ export class RulesEngine {
 
   resumeAfterPass(nextTurn: number): void {
     this.e.gtg_resume_after_pass(nextTurn);
+  }
+
+  analyzePosition(
+    playouts = 64,
+    seed = (Date.now() >>> 0) || 1
+  ): { bestMove: number; winRate: number; lead: number } {
+    const bestMove = this.e.gtg_analyze_position(playouts, seed >>> 0);
+    const bp = this.e.gtg_analysis_winrate_bp();
+    const leadX2 = this.e.gtg_analysis_lead_x2();
+    return { bestMove, winRate: bp / 100, lead: leadX2 / 2 };
   }
 }
 

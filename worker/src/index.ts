@@ -1,7 +1,9 @@
 import rulesWasm from './rules.wasm';
 import problemsJson from '../../web/data/problems.json';
-import { RulesEngine, PLAY_OK, tagsToConcepts } from '../../web/src/wasm.js';
+import { RulesEngine, PLAY_OK, coordLabel, tagsToConcepts } from '../../web/src/wasm.js';
 import { filterCoachReply } from './filter.js';
+import { callGemini } from './gemini.js';
+import { selectVerifiedMoments, type ClientSwing, type ServerMoveTag } from './review-moments.js';
 export { BudgetDO } from './budget.js';
 export { RegistryDO } from './registry.js';
 export { RoomDO } from './room.js';
@@ -35,6 +37,7 @@ interface ReviewRequest {
   stage: number;
   voice: 'beginner' | 'club';
   eli5: boolean;
+  swingMoves?: ClientSwing[];
 }
 
 interface ExplainRequest {
@@ -58,47 +61,6 @@ async function sha256Hex(text: string): Promise<string> {
 
 async function initEngine(): Promise<RulesEngine> {
   return RulesEngine.fromModule(rulesWasm as unknown as WebAssembly.Module);
-}
-
-async function callGemini(
-  apiKey: string,
-  prompt: string
-): Promise<{ ok: true; data: unknown } | { ok: false; status: number }> {
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`;
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      contents: [{ parts: [{ text: prompt }] }],
-      generationConfig: {
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: 'OBJECT',
-          properties: {
-            summary: { type: 'STRING' },
-            concept: { type: 'STRING' },
-            idea: { type: 'STRING' },
-          },
-          required: ['summary', 'concept', 'idea'],
-        },
-        maxOutputTokens: 220,
-      },
-    }),
-  });
-
-  if (!res.ok) {
-    return { ok: false, status: res.status };
-  }
-  const json = (await res.json()) as {
-    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-  };
-  const text = json.candidates?.[0]?.content?.parts?.[0]?.text;
-  if (!text) return { ok: false, status: 502 };
-  try {
-    return { ok: true, data: JSON.parse(text) };
-  } catch {
-    return { ok: false, status: 502 };
-  }
 }
 
 export default {
@@ -185,26 +147,35 @@ export default {
       engine.newGame(body.size, body.komiX2, 0);
       if (body.handicap >= 2) engine.setupHandicap(body.handicap);
 
-      const moments: Array<{ n: number; tags: string[]; leadNote: string }> = [];
+      const allMoveTags: ServerMoveTag[] = [];
       for (let i = 0; i < body.moves.length; i++) {
         const mv = body.moves[i];
+        const colour: 'B' | 'W' = engine.turn === 1 ? 'B' : 'W';
         const tagFlags = mv >= 0 ? engine.detectCoachTags(mv) : 0;
         if (engine.play(mv) !== PLAY_OK) {
           return Response.json({ ok: false, reason: 'illegal_move_in_replay' }, { status: 400 });
         }
         const concepts = tagsToConcepts(tagFlags);
-        if (concepts.length > 0) {
-          moments.push({
-            n: i + 1,
-            tags: concepts.map((c) => c.tag),
-            leadNote: concepts[0].note,
-          });
-        }
+        allMoveTags.push({
+          ply: i,
+          colour,
+          point: coordLabel(body.size, mv),
+          tags: concepts.map((c) => c.tag),
+        });
       }
 
-      const keyMoments = moments.slice(-3);
-      const allowedTags = Array.from(new Set(keyMoments.flatMap((m) => m.tags)));
+      const verifiedMoments = selectVerifiedMoments(allMoveTags, body.swingMoves, 3);
+      const allowedTags = Array.from(new Set(verifiedMoments.flatMap((m) => m.tags)));
       if (allowedTags.length === 0) allowedTags.push('general');
+
+      // Strip raw coordinates before sending to Gemini (filter rejects coordinates).
+      const keyMoments = verifiedMoments.map((m) => ({
+        n: m.ply + 1,
+        colour: m.colour,
+        tags: m.tags,
+        ...(m.leadBefore !== undefined ? { leadBefore: m.leadBefore } : {}),
+        ...(m.leadAfter !== undefined ? { leadAfter: m.leadAfter } : {}),
+      }));
 
       const resvRes = await budgetStub.fetch(
         new Request('https://budget/reserve', {
