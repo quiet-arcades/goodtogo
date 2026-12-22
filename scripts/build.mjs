@@ -51,15 +51,25 @@ execFileSync(
   { cwd: root, env, stdio: 'inherit' }
 );
 
-// 2. Bundle TypeScript app
-await esbuild.build({
-  entryPoints: [join(root, 'web', 'src', 'app.ts')],
-  bundle: true,
-  format: 'esm',
-  minify: true,
-  sourcemap: true,
-  outfile: join(distDir, 'app.js'),
-});
+// 2. Bundle TypeScript app and Web Worker
+await Promise.all([
+  esbuild.build({
+    entryPoints: [join(root, 'web', 'src', 'app.ts')],
+    bundle: true,
+    format: 'esm',
+    minify: true,
+    sourcemap: true,
+    outfile: join(distDir, 'app.js'),
+  }),
+  esbuild.build({
+    entryPoints: [join(root, 'web', 'src', 'engine-worker.ts')],
+    bundle: true,
+    format: 'esm',
+    minify: true,
+    sourcemap: true,
+    outfile: join(distDir, 'engine-worker.js'),
+  }),
+]);
 
 // 3. Copy static assets
 for (const file of ['index.html', 'tokens.css', 'styles.css', 'manifest.webmanifest']) {
@@ -76,6 +86,7 @@ const assets = [
   './tokens.css',
   './styles.css',
   './app.js',
+  './engine-worker.js',
   './rules.wasm',
   './manifest.webmanifest',
   './icons/favicon.svg',

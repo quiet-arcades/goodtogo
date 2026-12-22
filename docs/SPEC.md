@@ -24,7 +24,7 @@ Three parts, in order of importance:
 3. **Play a friend.** A 6-character room code, reconnect, the server is the referee, no chat and
    no names. Ported from Chess and Cards.
 
-A **coach** runs through all three: free, instant notes on the device, and a Claude-written
+A **coach** runs through all three: free, instant notes on the device, and a Gemini-written
 review of a game's three biggest moments plus a few "Explain this move" taps, for signed-in
 allowlisted adults under a hard spend cap.
 
@@ -35,9 +35,9 @@ allowlisted adults under a hard spend cap.
 | 1 | What to build | A Go game like Chess and Cards, with learning to play Go as the main objective (owner, 2026-11-11) |
 | 2 | Name | **Good to Go**, at `go.prignano.ai` (moved from `gtg.prignano.ai`, owner, 2026-11-13), repo `quiet-arcades/goodtogo` (moved from `nickprignano/goodtogo`, 2026-11-19) |
 | 5 | Languages | Game logic in Go, compiled with TinyGo to WebAssembly; the board, app and Worker in TypeScript (owner, 2026-11-13) |
-| 3 | Age rating | All ages for the app; the Claude coach for allowlisted adults, children using it on a parent's sign-in (owner, 2026-11-18) |
+| 3 | Age rating | All ages for the app; the Gemini coach for allowlisted adults, children using it on a parent's sign-in (owner, 2026-11-18) |
 | 4 | Reviews | Fable red team (done, 2026-11-11) and Gemini outside review (done, 2026-11-18) |
-| 6 | Coach budget | $5 a month hard workspace limit on Sonnet, like Cards (owner, 2026-11-18) |
+| 6 | Coach budget | $5 a month hard cap via Google AI Studio (Gemini) (owner, 2026-11-18; migrated from Anthropic/Sonnet) |
 | - | License | MIT. Every part is our own; the room and coach Worker code is ported from Chess (GPL-3.0-or-later), which the owner may relicense because the Chess history has only the owner's and Claude's commits (checked 2026-11-11). No GPL engine is shipped (see "Engine") |
 
 ## Goals and non-goals
@@ -157,9 +157,9 @@ reviews:
 ## The coach
 
 The coach follows the Chess and Cards design: the engine and rules module supply every fact,
-Claude only puts them into words, and Claude is used only where it adds the most.
+Gemini only puts them into words, and Gemini is used only where it adds the most.
 
-**One Go-specific risk shapes everything here:** language models read Go positions badly. Claude
+**One Go-specific risk shapes everything here:** language models read Go positions badly. Gemini
 is never asked what is happening on a board, never sees coordinates it could misread, and can
 only name ideas the code has detected.
 
@@ -175,14 +175,14 @@ only name ideas the code has detected.
 - After every game: a territory map, the score, and the three moments where the score lead swung
   most, each with the lesson that teaches the idea detected there.
 
-**Claude, for signed-in allowlisted adults:**
+**Gemini, for signed-in allowlisted adults:**
 
 - A **post-game review** of the three biggest moments: what happened, and the one idea that would
   have helped.
 - **"Explain this move"** taps, up to 5 a day, on a move in a finished game or a problem.
 - Two voices: **Beginner** (one idea, no jargon) and **Club** (names the shape or tactic).
 
-**What Claude sees.** The Worker rebuilds every prompt from its own replay of the game and never
+**What Gemini sees.** The Worker rebuilds every prompt from its own replay of the game and never
 forwards request JSON. For `"Explain this move"` on a problem (which starts mid-game), the Worker
 looks up the starting position by `problemId` from the bundled problem set rather than trusting
 an arbitrary board state from the client. For each of the three moments only (not the whole game):
@@ -198,22 +198,21 @@ an arbitrary board state from the client. For each of the three moments only (no
   it; a forged number only misleads the person who forged it.
 - The player's stage and the coach level. No free text, names or account details.
 
-**What Claude writes.** A JSON schema with short text fields, a `concept` chosen from the tags
-supplied for that moment (code, not Claude, maps it to a lesson link), and placeholders such as
+**What Gemini writes.** A JSON schema with short text fields, a `concept` chosen from the tags
+supplied for that moment (code, not Gemini, maps it to a lesson link), and placeholders such as
 `{p1}` or `{groupA}` instead of coordinates, which the app renders as marks on the board. A
 deterministic output filter, with its own test, rejects any reply that contains a coordinate-like
 token or names a Go concept (ladder, net, snapback, seki, dead, alive, ko and so on) whose tag
 was not supplied. A rejected reply falls back to the free notes and still counts against the
 user's limit. The review is labelled "written by AI".
 
-**Spend,** carried over from Chess and Cards with all their fixes: its own Anthropic workspace
-with a $5 monthly limit, Sonnet, the reserve-then-settle budget Durable
-Object, a daily cap, and failing closed to the free notes. Also: `ctx.waitUntil()` around the call
-and its settlement; reservations not settled within 2 minutes count as spent; the workspace
-limit's 400 response is handled; filtered or cut-off replies count against the user; and usage
-counters expire on their own and are not reset by "Delete my data". Since only three moments are
-sent, a review costs about what a Cards review does; reviews per day are restated from the real
-reserve figure in build 3.
+**Spend,** carried over from Chess and Cards with all their fixes: a Google AI Studio API key
+(`GEMINI_API_KEY`, `store: false`) with a $5 monthly app cap on `gemini-3.5-flash-lite`, the
+reserve-then-settle budget Durable Object, a daily cap, and failing closed to the free notes. Also:
+`ctx.waitUntil()` around the call and its settlement; reservations not settled within 2 minutes
+count as spent; upstream quota/400 responses are handled; filtered or cut-off replies count against
+the user; and usage counters expire on their own and are not reset by "Delete my data". Since only
+three moments are sent, reviews per day are bounded by the reserve figure and daily cap.
 
 **Sign-in:** Cloudflare Access on the coach paths only, Google as provider, a closed allowlist of
 adults the owner edits (its own list, not Chess's family list). Children use the coach on a
@@ -323,10 +322,10 @@ build and deploys on merge to `main`.
   `'wasm-unsafe-eval'` in `script-src` for WebAssembly instantiation), and the
   theme header pinned by commit with an integrity hash, as in Chess.
 - Rooms keep nothing after they close. The Worker keeps no game records or request logs.
-- Claude receives only the three moments' facts, the stage and the level.
+- Gemini receives only the three moments' facts, the stage and the level.
 - The privacy page names everything outside the device: the jsDelivr request for the theme
   header, Cloudflare (rooms, Access sign-in logs), Google (sign-in for allowlisted adults) and
-  Anthropic's short-term API retention.
+  Google AI Studio / Gemini API (with `store: false`).
 
 ## Build plan
 
@@ -344,8 +343,35 @@ Four PRs, one at a time, after Gradient Descent and whatever else is ahead in th
 4. **Rooms:** registry and room Durable Objects, hard caps, clocks, the dead-stone agreement.
 
 Launch ends with the `content/games.json` PR in prignanodotai-web. The owner's steps: create the
-repo (done, 2026-11-11), add the domain, create the Anthropic workspace with its limit and put the
-key in the Worker secret, and set up the coach allowlist in Cloudflare Access.
+repo (done, 2026-11-11), add the domain, create the Google AI Studio API key and store
+`GEMINI_API_KEY` in the Worker secret, and set up the coach allowlist in Cloudflare Access.
+
+## v1.5 Flagship Roadmap (EOY 2026 — Sprints 1–4)
+
+Four sprints to elevate Good to Go (`go.prignano.ai`) from v1 to flagship quality while keeping Quiet
+Arcades' calm, zero-account, kid-safe identity:
+
+1. **Sprint 1 (Dec 22–23) — Tactile Board, Sound & Web Worker:** Offload heavy `rules.wasm` AI and
+   ownership calls to a Web Worker (`engine-worker.js`), eliminate full-DOM re-renders on moves, add
+   board rim coordinates (`A–T` skipping `I`, `1–19`), hover ghost stone, mineral stone gradients and
+   shadows, capture fade animation, move-numbers toggle, board arrows API, layered Web Audio
+   *kaya*-wood stone and capture sounds, and Player HUD cards.
+2. **Sprint 2 (Dec 24–25) — Flagship Game Review & Stronger Engine:** Upgrade `engine/mcts.go` to
+   MCTS tree + RAVE + tactical playouts; interactive Game Review (scrubber, SVG score-lead graph,
+   move grades, best-move board arrows, territory overlay, SGF export/import, saved Game Archive);
+   wire the Gemini Coach to the real 3 biggest score swings.
+3. **Sprint 3 (Dec 26–28) — Interactive Multi-Move Puzzles & Full Curriculum:** Upgrade
+   `engine/solver.go` to return defender replies and wrong-move refutations; expand
+   `problems.json` to 200+ varied multi-move tactical and life-and-death puzzles; expand Stages 3–6
+   lessons to 3–5 problem checks with board-played refutations; add a calm Skill / Motif Mastery
+   overview.
+4. **Sprint 4 (Dec 29–31) — Rooms Polish, Browser QA & Flagship Launch:** Room token reconnect
+   persistence, live ticking clocks, Resign, Copy Invite Link, move sounds, and post-room Game
+   Review; full desktop/mobile/a11y/offline/Access QA pass; reconnect Workers Builds on
+   `quiet-arcades/goodtogo` and feature Good to Go on `quietarcades.com` and `prignano.ai`.
+
+**Out of scope for EOY (Q1 v2):** public ranked matchmaking against strangers, user accounts or
+leaderboards, and an ONNX KataGo network for strong 19x19 play.
 
 ## Open questions for the owner
 

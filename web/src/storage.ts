@@ -25,6 +25,8 @@ export interface UserState {
   soundOn: boolean;
   speechOn: boolean;
   highContrast: boolean;
+  showCoords: boolean;
+  showMoveNumbers: boolean;
   completedLessons: string[];
   captureWinsStage1: number;
   gtgLevel: number;
@@ -44,6 +46,8 @@ export function defaultState(): UserState {
     soundOn: true,
     speechOn: false,
     highContrast: false,
+    showCoords: true,
+    showMoveNumbers: false,
     completedLessons: [],
     captureWinsStage1: 0,
     gtgLevel: 1,
