@@ -50,6 +50,7 @@ export class RoomDO {
       markingStartedAt: logic.markingStartedAt,
       phase: logic.phase,
       winner: logic.winner,
+      finishReason: logic.finishReason,
       score: logic.score,
     };
     await this.storage.put('room', data);
@@ -135,20 +136,24 @@ export class RoomDO {
           res = current.acceptMarks(seat, msg.hash, now);
         } else if (msg.type === 'disagree_marks') {
           res = current.disagreeMarks(seat, now);
+        } else if (msg.type === 'resign') {
+          res = current.resign(seat, now);
         }
         await this.saveLogic(current);
         if (!res.ok) {
           server.send(JSON.stringify({ type: 'error', reason: res.reason }));
         }
-        this.broadcast(current.snapshot());
+        this.broadcast(current.snapshot(now));
       });
 
       server.addEventListener('close', async () => {
         this.sockets.delete(server);
         const current = await this.loadLogic();
         if (current && current.phase === 'playing') {
-          current.disconnectedAt[seat - 1] = Date.now();
+          const now = Date.now();
+          current.disconnectedAt[seat - 1] = now;
           await this.saveLogic(current);
+          this.broadcast(current.snapshot(now));
         }
       });
 

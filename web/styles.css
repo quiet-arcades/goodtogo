@@ -265,6 +265,7 @@ body {
   font-variant-numeric: tabular-nums;
   font-size: 0.76rem;
   color: var(--muted);
+  white-space: nowrap;
 }
 .turn-badge, .thinking-badge {
   font-size: 0.72rem;
@@ -530,4 +531,59 @@ body {
   border: 1px solid var(--accent);
   color: var(--accent);
   vertical-align: middle;
+}
+
+/* Rooms Polish & Mobile Responsive (Sprint 4) */
+.clock-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.clock-pill {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 0.9rem;
+  font-weight: 600;
+  text-align: center;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-sunken);
+  color: var(--text);
+}
+.clock-pill.active {
+  border-color: var(--accent);
+  background: var(--surface);
+}
+.clock-pill.clock-low {
+  border-color: var(--atari);
+  color: var(--atari);
+}
+.invite-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 0.8rem;
+  word-break: break-all;
+}
+.resume-room-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-sm);
+  background: var(--surface-sunken);
+}
+
+@media (max-width: 520px) {
+  .shell { padding: 10px; gap: 12px; }
+  .topbar { gap: 8px; }
+  .tab, .btn { padding: 6px 10px; font-size: 0.86rem; }
+  .hud-row, .accuracy-row, .clock-row { grid-template-columns: 1fr; }
+  .qa-form { flex-direction: column; }
+  .mastery-grid { grid-template-columns: 1fr; }
 }

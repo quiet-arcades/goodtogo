@@ -17,6 +17,7 @@ export interface RoomEngine {
 }
 
 export type RoomPhase = 'waiting' | 'playing' | 'marking' | 'finished' | 'expired';
+export type FinishReason = 'score' | 'resign' | 'timeout' | 'disconnect' | null;
 
 export interface RoomConfig {
   code: string;
@@ -35,8 +36,12 @@ export interface RoomSnapshot {
   moves: number[];
   turn: number;
   winner: number;
+  finishReason: FinishReason;
   blackMs: number;
   whiteMs: number;
+  turnStartedAt: number;
+  serverNowMs: number;
+  disconnectedSeats: [boolean, boolean];
   deadMarks: number[];
   accept: [boolean, boolean];
   noDeadMarksNextPass: boolean;
@@ -64,6 +69,7 @@ export interface PersistedRoom {
   markingStartedAt: number;
   phase: RoomPhase;
   winner: number;
+  finishReason?: FinishReason;
   score: { black: number; white: number } | null;
 }
 
@@ -101,6 +107,7 @@ export class RoomLogic {
   turnStartedAt: number;
   markingStartedAt = 0;
   winner = 0;
+  finishReason: FinishReason = null;
   score: { black: number; white: number } | null = null;
   private engine: RoomEngine;
 
@@ -148,6 +155,7 @@ export class RoomLogic {
     this.markingStartedAt = saved.markingStartedAt;
     this.phase = saved.phase;
     this.winner = saved.winner;
+    this.finishReason = saved.finishReason ?? null;
     this.score = saved.score;
     this.rebuildBoard();
   }
@@ -279,6 +287,19 @@ export class RoomLogic {
     return { ok: true };
   }
 
+  resign(seat: 1 | 2, nowMs = Date.now()): { ok: true } | { ok: false; reason: string } {
+    if (this.phase !== 'playing' && this.phase !== 'marking') {
+      return { ok: false, reason: 'not_playing' };
+    }
+    const quotaErr = this.checkActionQuota(seat, nowMs);
+    if (quotaErr) return { ok: false, reason: quotaErr };
+
+    this.winner = seat === BLACK ? WHITE : BLACK;
+    this.finishReason = 'resign';
+    this.phase = 'finished';
+    return { ok: true };
+  }
+
   private resumeFromDisagreement(disputingSeat: 1 | 2, nowMs: number): void {
     this.phase = 'playing';
     this.noDeadMarksNextPass = true;
@@ -299,11 +320,13 @@ export class RoomLogic {
     const sc = this.engine.scoreWithDead(deadArr);
     this.score = { black: sc.black, white: sc.white };
     this.winner = sc.black > sc.white ? BLACK : WHITE;
+    this.finishReason = 'score';
     this.phase = 'finished';
   }
 
-  private finishByTimeout(winner: number): void {
+  private finishByTimeout(winner: number, reason: FinishReason = 'timeout'): void {
     this.winner = winner;
+    this.finishReason = reason;
     this.phase = 'finished';
   }
 
@@ -347,13 +370,13 @@ export class RoomLogic {
     }
     for (let s = 0; s < 2; s++) {
       if (this.disconnectedAt[s] > 0 && nowMs >= this.disconnectedAt[s] + DISCONNECT_CLAIM_MS && this.phase === 'playing') {
-        this.finishByTimeout(s === 0 ? WHITE : BLACK);
+        this.finishByTimeout(s === 0 ? WHITE : BLACK, 'disconnect');
         return;
       }
     }
   }
 
-  snapshot(): RoomSnapshot {
+  snapshot(nowMs = Date.now()): RoomSnapshot {
     return {
       code: this.code,
       size: this.size,
@@ -364,8 +387,12 @@ export class RoomLogic {
       moves: this.moves,
       turn: this.engine.turn,
       winner: this.winner,
+      finishReason: this.finishReason,
       blackMs: this.blackMs,
       whiteMs: this.whiteMs,
+      turnStartedAt: this.turnStartedAt,
+      serverNowMs: nowMs,
+      disconnectedSeats: [this.disconnectedAt[0] > 0, this.disconnectedAt[1] > 0],
       deadMarks: this.deadMarks,
       accept: this.accept,
       noDeadMarksNextPass: this.noDeadMarksNextPass,

@@ -61,4 +61,30 @@ test('RoomLogic: turns, 0.5s rate limit, marking agreement, and second-pass all-
   assert.equal(room.playMove(2, -1, t0 + 9000).ok, true);
   assert.equal(room.phase, 'finished');
   assert.ok(room.score !== null);
+  assert.equal(room.finishReason, 'score');
+});
+
+test('RoomLogic: resign, finishReason, turnStartedAt/serverNowMs, and disconnectedSeats', async () => {
+  const eng = await RulesEngine.fromBytes(wasmBytes);
+  const t0 = 1_700_000_000_000;
+  const room = new RoomLogic({ code: 'XYZ789', size: 9, handicap: 0, clocksOn: true }, eng, 'tok-1', t0);
+  assert.equal(room.join('tok-2', t0 + 100).ok, true);
+  assert.equal(room.playMove(1, 20, t0 + 1000).ok, true);
+
+  room.disconnectedAt[1] = t0 + 1500;
+  const snap = room.snapshot(t0 + 2500);
+  assert.equal(snap.turnStartedAt, t0 + 1000);
+  assert.equal(snap.serverNowMs, t0 + 2500);
+  assert.deepEqual(snap.disconnectedSeats, [false, true]);
+  assert.equal(snap.finishReason, null);
+
+  // Resign finishes game cleanly and awards win to opponent
+  assert.equal(room.resign(1, t0 + 3000).ok, true);
+  const doneSnap = room.snapshot(t0 + 3000);
+  assert.equal(doneSnap.phase, 'finished');
+  assert.equal(doneSnap.winner, 2);
+  assert.equal(doneSnap.finishReason, 'resign');
+
+  // Cannot resign twice
+  assert.equal(room.resign(2, t0 + 4000).ok, false);
 });
