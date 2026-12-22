@@ -1,6 +1,7 @@
-import { renderBoard } from './board.js';
+import { CapturedStone, renderBoard } from './board.js';
+import { EngineWorkerClient } from './engine-client.js';
 import { QUICK_QUESTIONS, answerQuestion } from './qa.js';
-import { playCaptureClick, playPassChime, playStoneClick, speakText, stopSpeech } from './sound.js';
+import { playCaptureClick, playIllegalTap, playPassChime, playStoneClick, speakText, stopSpeech } from './sound.js';
 import {
   SavedGame,
   UserState,
@@ -88,10 +89,34 @@ type Tab = 'learn' | 'problems' | 'computer' | 'shared' | 'friend' | 'qa';
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 let engine: RulesEngine;
+let engineWorker: EngineWorkerClient;
 let lessonsData: LessonsPayload;
 let problemsData: ProblemsPayload;
 let state: UserState = loadState();
 let activeTab: Tab = 'learn';
+
+// Async Worker guards & board animation state
+let aiRequestSeq = 0;
+let aiThinking = false;
+let lastCaptured: CapturedStone[] = [];
+let moveNumbersCache = new Map<number, number>();
+
+// Persistent DOM chrome references (avoids full-DOM teardown on moves)
+let chromeMounted = false;
+let mainEl: HTMLElement | null = null;
+let privacySlot: HTMLElement | null = null;
+const tabButtons = new Map<Tab, HTMLButtonElement>();
+const pillButtons: {
+  eli5?: HTMLButtonElement;
+  sound?: HTMLButtonElement;
+  speech?: HTMLButtonElement;
+  hc?: HTMLButtonElement;
+  coords?: HTMLButtonElement;
+  moveNums?: HTMLButtonElement;
+} = {};
+let mountedViewKey = '';
+let activeBoardBox: HTMLElement | null = null;
+let activeSidePanel: HTMLElement | null = null;
 
 // Learn state
 let currentLesson: Lesson | null = null;
@@ -178,6 +203,26 @@ function statusMessage(code: number): string {
   return 'That spot is not legal.';
 }
 
+function diffCaptured(before: Uint8Array, after: Uint8Array): CapturedStone[] {
+  const out: CapturedStone[] = [];
+  const len = Math.min(before.length, after.length);
+  for (let i = 0; i < len; i++) {
+    if (before[i] !== EMPTY && after[i] === EMPTY) {
+      out.push({ idx: i, color: before[i] });
+    }
+  }
+  return out;
+}
+
+function updateScoreFromDead(game: SavedGame): void {
+  if (!deadOverlay) return;
+  const sc = engine.scoreWithDead(deadOverlay);
+  territoryOverlay = sc.territory;
+  const winnerName = sc.black > sc.white ? 'Black' : sc.white > sc.black ? 'White' : 'Draw';
+  scoreSummary = `Area score — Black ${sc.black}, White ${sc.white} (${winnerName} wins). Tap stones to toggle dead/alive.`;
+  void game;
+}
+
 function computeEndOfGameScore(game: SavedGame): void {
   if (game.captureTarget > 0) {
     const winnerName = engine.winner === BLACK ? 'Black' : 'White';
@@ -187,21 +232,47 @@ function computeEndOfGameScore(game: SavedGame): void {
     return;
   }
 
-  if (!deadOverlay) {
-    const grid = engine.getGrid();
-    const { ownership } = engine.estimateOwnership(48);
-    const dead = new Uint8Array(grid.length);
-    for (let i = 0; i < grid.length; i++) {
-      if (grid[i] === BLACK && ownership[i] <= -60) dead[i] = 1;
-      else if (grid[i] === WHITE && ownership[i] >= 60) dead[i] = 1;
-    }
-    deadOverlay = dead;
+  if (deadOverlay) {
+    updateScoreFromDead(game);
+    return;
   }
 
-  const sc = engine.scoreWithDead(deadOverlay);
+  // Show immediate provisional area score while the Worker estimates dead stones
+  const sc = engine.areaScore();
   territoryOverlay = sc.territory;
-  const winnerName = sc.black > sc.white ? 'Black' : sc.white > sc.black ? 'White' : 'Draw';
-  scoreSummary = `Area score — Black ${sc.black}, White ${sc.white} (${winnerName} wins). Tap stones to toggle dead/alive.`;
+  scoreSummary = `Estimating dead stones… (provisional: Black ${sc.black}, White ${sc.white})`;
+
+  const reqSeq = ++aiRequestSeq;
+  const input = {
+    size: game.size,
+    komiX2: game.komiX2,
+    captureTarget: game.captureTarget,
+    handicap: game.handicap,
+    moves: [...game.moves],
+  };
+
+  void engineWorker
+    .estimateOwnership(input, 48)
+    .then(({ ownership }) => {
+      if (reqSeq !== aiRequestSeq || currentGame !== game || engine.winner === 0) return;
+      const grid = engine.getGrid();
+      const dead = new Uint8Array(grid.length);
+      for (let i = 0; i < grid.length; i++) {
+        if (grid[i] === BLACK && ownership[i] <= -60) dead[i] = 1;
+        else if (grid[i] === WHITE && ownership[i] >= 60) dead[i] = 1;
+      }
+      deadOverlay = dead;
+      updateScoreFromDead(game);
+      playNote = scoreSummary;
+      render();
+    })
+    .catch(() => {
+      if (reqSeq !== aiRequestSeq || currentGame !== game) return;
+      deadOverlay = new Uint8Array(engine.size * engine.size);
+      updateScoreFromDead(game);
+      playNote = scoreSummary;
+      render();
+    });
 }
 
 function replaySavedGame(game: SavedGame): void {
@@ -209,8 +280,23 @@ function replaySavedGame(game: SavedGame): void {
   if (game.handicap >= 2) {
     engine.setupHandicap(game.handicap);
   }
-  for (const mv of game.moves) {
-    engine.play(mv);
+  moveNumbersCache = new Map<number, number>();
+  let prevGrid = state.showMoveNumbers ? engine.getGrid() : null;
+  for (let i = 0; i < game.moves.length; i++) {
+    const mv = game.moves[i];
+    const ok = engine.play(mv) === PLAY_OK;
+    if (ok && prevGrid) {
+      const nextGrid = engine.getGrid();
+      for (let p = 0; p < nextGrid.length; p++) {
+        if (prevGrid[p] !== EMPTY && nextGrid[p] === EMPTY) {
+          moveNumbersCache.delete(p);
+        }
+      }
+      if (mv >= 0 && nextGrid[mv] !== EMPTY) {
+        moveNumbersCache.set(mv, i + 1);
+      }
+      prevGrid = nextGrid;
+    }
   }
   territoryOverlay = null;
   deadOverlay = null;
@@ -228,6 +314,9 @@ function startNewGame(
   level: number,
   handicap = 0
 ): void {
+  aiRequestSeq++;
+  aiThinking = false;
+  lastCaptured = [];
   const actualKomi = handicap >= 2 ? 1 : komiX2;
   currentGame = {
     mode,
@@ -242,6 +331,7 @@ function startNewGame(
     updatedAt: Date.now(),
   };
   ghostPoint = -1;
+  coachNotes = '';
   replaySavedGame(currentGame);
   playNote =
     handicap >= 2
@@ -286,44 +376,71 @@ function recordRankedOutcome(playerWon: boolean): string {
 }
 
 function triggerComputerMove(): void {
-  window.setTimeout(() => {
-    if (!currentGame || engine.winner !== 0 || engine.turn !== WHITE) return;
-    const aiMove =
-      currentGame.captureTarget > 0
-        ? engine.chooseMove(currentGame.level)
-        : engine.chooseMoveGTG(currentGame.level);
-    const aiPrevCaps = engine.captures(WHITE);
-    engine.play(aiMove);
-    currentGame.moves.push(aiMove);
-    currentGame.updatedAt = Date.now();
-    replaySavedGame(currentGame);
-    state.savedGame = currentGame;
-    saveState(state);
+  if (!currentGame || engine.winner !== 0 || engine.turn !== WHITE) return;
+  const game = currentGame;
+  const reqSeq = ++aiRequestSeq;
+  aiThinking = true;
+  render();
 
-    if (aiMove === PASS_POINT) {
-      playPassChime(state.soundOn);
-    } else if (engine.captures(WHITE) > aiPrevCaps) {
-      playCaptureClick(state.soundOn);
-    } else {
-      playStoneClick(state.soundOn);
-    }
+  const input = {
+    size: game.size,
+    komiX2: game.komiX2,
+    captureTarget: game.captureTarget,
+    handicap: game.handicap,
+    moves: [...game.moves],
+  };
 
-    if (engine.winner !== 0) {
-      const rankMsg = recordRankedOutcome(engine.winner === BLACK);
-      playNote = scoreSummary + rankMsg;
-      playPassChime(state.soundOn);
-    } else {
-      playNote =
-        aiMove === PASS_POINT
-          ? 'Computer passed. Your turn!'
-          : `Computer played ${coordLabel(currentGame.size, aiMove)}. Your turn!`;
-    }
-    render();
-  }, 220);
+  const startedAt = Date.now();
+  const movePromise =
+    game.captureTarget > 0
+      ? engineWorker.chooseMove(input, game.level)
+      : engineWorker.chooseMoveGTG(input, game.level);
+
+  void movePromise.then((aiMove) => {
+    const wait = Math.max(0, 160 - (Date.now() - startedAt));
+    window.setTimeout(() => {
+      if (reqSeq !== aiRequestSeq || currentGame !== game || engine.winner !== 0 || engine.turn !== WHITE) {
+        return;
+      }
+      aiThinking = false;
+      const beforeGrid = engine.getGrid();
+      const aiPrevCaps = engine.captures(WHITE);
+      engine.play(aiMove);
+      const afterGrid = engine.getGrid();
+      lastCaptured = diffCaptured(beforeGrid, afterGrid);
+      const capturedCount = engine.captures(WHITE) - aiPrevCaps;
+
+      game.moves.push(aiMove);
+      game.updatedAt = Date.now();
+      replaySavedGame(game);
+      state.savedGame = game;
+      saveState(state);
+
+      if (aiMove === PASS_POINT) {
+        playPassChime(state.soundOn);
+      } else if (capturedCount > 0) {
+        playCaptureClick(state.soundOn, capturedCount);
+      } else {
+        playStoneClick(state.soundOn);
+      }
+
+      if (engine.winner !== 0) {
+        const rankMsg = recordRankedOutcome(engine.winner === BLACK);
+        playNote = scoreSummary + rankMsg;
+        playPassChime(state.soundOn);
+      } else {
+        playNote =
+          aiMove === PASS_POINT
+            ? 'Computer passed. Your turn!'
+            : `Computer played ${coordLabel(game.size, aiMove)}. Your turn!`;
+      }
+      render();
+    }, wait);
+  });
 }
 
 function handleBoardSelectInGame(idx: number): void {
-  if (!currentGame) return;
+  if (!currentGame || aiThinking) return;
 
   // Allow toggling dead stones after double-pass in real games
   if (engine.winner !== 0) {
@@ -331,7 +448,7 @@ function handleBoardSelectInGame(idx: number): void {
       const grid = engine.getGrid();
       if (idx >= 0 && idx < grid.length && grid[idx] !== EMPTY) {
         deadOverlay[idx] = deadOverlay[idx] ? 0 : 1;
-        computeEndOfGameScore(currentGame);
+        updateScoreFromDead(currentGame);
         playNote = scoreSummary;
         render();
       }
@@ -357,20 +474,24 @@ function handleBoardSelectInGame(idx: number): void {
   }
 
   const activeColor = engine.turn;
+  const beforeGrid = engine.getGrid();
   const prevCaps = engine.captures(activeColor);
   const warnings = idx === PASS_POINT ? 0 : engine.detectWarnings(idx);
   const res = engine.play(idx);
   if (res !== PLAY_OK) {
+    playIllegalTap(state.soundOn);
     playNote = statusMessage(res);
     render();
     return;
   }
 
-  const capturedNow = engine.captures(activeColor) > prevCaps;
+  const afterGrid = engine.getGrid();
+  lastCaptured = diffCaptured(beforeGrid, afterGrid);
+  const capturedCount = engine.captures(activeColor) - prevCaps;
   if (idx === PASS_POINT) {
     playPassChime(state.soundOn);
-  } else if (capturedNow) {
-    playCaptureClick(state.soundOn);
+  } else if (capturedCount > 0) {
+    playCaptureClick(state.soundOn, capturedCount);
   } else {
     playStoneClick(state.soundOn);
   }
@@ -395,8 +516,7 @@ function handleBoardSelectInGame(idx: number): void {
   }
 
   if (currentGame.mode === 'computer' && engine.turn === WHITE) {
-    playNote = warnText || 'Computer is thinking...';
-    render();
+    playNote = warnText || 'Computer is thinking…';
     triggerComputerMove();
     return;
   }
@@ -408,6 +528,9 @@ function handleBoardSelectInGame(idx: number): void {
 
 function undoLastMove(): void {
   if (!currentGame || currentGame.moves.length === 0) return;
+  aiRequestSeq++;
+  aiThinking = false;
+  lastCaptured = [];
   currentGame.assisted = true;
   if (currentGame.mode === 'computer') {
     currentGame.moves.pop();
@@ -489,6 +612,7 @@ function handleProblemMove(idx: number): void {
   if (!prob) return;
 
   if (idx !== PASS_POINT && engine.isLegal(idx) !== PLAY_OK) {
+    playIllegalTap(state.soundOn);
     lessonFeedback = statusMessage(engine.isLegal(idx));
     render();
     return;
@@ -565,6 +689,7 @@ function handleBankProblemMove(idx: number): void {
   if (!activeBankProblem) return;
   const prob = activeBankProblem;
   if (engine.isLegal(idx) !== PLAY_OK) {
+    playIllegalTap(state.soundOn);
     bankFeedback = statusMessage(engine.isLegal(idx));
     render();
     return;
@@ -604,10 +729,7 @@ function handleBankProblemMove(idx: number): void {
 
 // --- Rendering ---
 
-function render(): void {
-  const root = document.getElementById('app');
-  if (!root) return;
-
+function mountChrome(root: HTMLElement): void {
   const shell = el('div', 'shell');
 
   const header = el('header', 'topbar');
@@ -634,10 +756,13 @@ function render(): void {
         : t === 'friend'
         ? 'Play a Friend'
         : 'Rules Q&A';
-    const btn = el('button', `tab ${activeTab === t ? 'active' : ''}`, label);
+    const btn = el('button', 'tab', label);
     btn.addEventListener('click', () => {
       clearDemoTimer();
       stopSpeech();
+      aiRequestSeq++;
+      aiThinking = false;
+      lastCaptured = [];
       activeTab = t;
       if (t === 'problems' && !activeBankProblem) {
         openBankProblem(getDailyProblem());
@@ -665,15 +790,13 @@ function render(): void {
       }
       render();
     });
+    tabButtons.set(t, btn);
     nav.appendChild(btn);
   });
 
   const controls = el('div', 'toggles');
-  const eli5Btn = el(
-    'button',
-    `pill ${state.eli5Mode ? 'on' : ''}`,
-    state.eli5Mode ? 'ELI5 Helper: ON' : 'ELI5 Helper: OFF'
-  );
+
+  const eli5Btn = el('button', 'pill');
   eli5Btn.title = 'Show liberty dots, atari rings, and simple warnings';
   eli5Btn.addEventListener('click', () => {
     state.eli5Mode = !state.eli5Mode;
@@ -681,14 +804,31 @@ function render(): void {
     render();
   });
 
-  const soundBtn = el('button', `pill ${state.soundOn ? 'on' : ''}`, state.soundOn ? 'Sound: ON' : 'Sound: OFF');
+  const coordsBtn = el('button', 'pill');
+  coordsBtn.title = 'Show board coordinates (A–T, 1–19)';
+  coordsBtn.addEventListener('click', () => {
+    state.showCoords = !state.showCoords;
+    saveState(state);
+    render();
+  });
+
+  const moveNumsBtn = el('button', 'pill');
+  moveNumsBtn.title = 'Show move numbers on stones';
+  moveNumsBtn.addEventListener('click', () => {
+    state.showMoveNumbers = !state.showMoveNumbers;
+    saveState(state);
+    if (currentGame) replaySavedGame(currentGame);
+    render();
+  });
+
+  const soundBtn = el('button', 'pill');
   soundBtn.addEventListener('click', () => {
     state.soundOn = !state.soundOn;
     saveState(state);
     render();
   });
 
-  const speechBtn = el('button', `pill ${state.speechOn ? 'on' : ''}`, state.speechOn ? 'Voice: ON' : 'Voice: OFF');
+  const speechBtn = el('button', 'pill');
   speechBtn.addEventListener('click', () => {
     state.speechOn = !state.speechOn;
     if (!state.speechOn) stopSpeech();
@@ -696,32 +836,26 @@ function render(): void {
     render();
   });
 
-  const hcBtn = el('button', `pill ${state.highContrast ? 'on' : ''}`, state.highContrast ? 'Contrast+' : 'Contrast');
+  const hcBtn = el('button', 'pill');
   hcBtn.addEventListener('click', () => {
     state.highContrast = !state.highContrast;
     saveState(state);
     render();
   });
 
-  controls.append(eli5Btn, soundBtn, speechBtn, hcBtn);
+  pillButtons.eli5 = eli5Btn;
+  pillButtons.coords = coordsBtn;
+  pillButtons.moveNums = moveNumsBtn;
+  pillButtons.sound = soundBtn;
+  pillButtons.speech = speechBtn;
+  pillButtons.hc = hcBtn;
+
+  controls.append(eli5Btn, coordsBtn, moveNumsBtn, soundBtn, speechBtn, hcBtn);
   header.append(brand, nav, controls);
   shell.appendChild(header);
 
-  const main = el('main', 'main');
-  if (activeTab === 'learn') {
-    main.appendChild(renderLearn());
-  } else if (activeTab === 'problems') {
-    main.appendChild(renderProblems());
-  } else if (activeTab === 'computer') {
-    main.appendChild(renderPlay('computer'));
-  } else if (activeTab === 'shared') {
-    main.appendChild(renderPlay('shared'));
-  } else if (activeTab === 'friend') {
-    main.appendChild(renderFriendRoom());
-  } else {
-    main.appendChild(renderQA());
-  }
-  shell.appendChild(main);
+  mainEl = el('main', 'main');
+  shell.appendChild(mainEl);
 
   const footer = el('footer', 'footer');
   const credit = el('span', 'muted');
@@ -768,6 +902,9 @@ function render(): void {
   const delBtn = el('button', 'link-btn danger', 'Delete my data');
   delBtn.addEventListener('click', () => {
     if (confirm('Delete all saved lessons, problems, and games on this device?')) {
+      aiRequestSeq++;
+      aiThinking = false;
+      lastCaptured = [];
       state = clearAllState();
       currentGame = null;
       currentLesson = null;
@@ -780,31 +917,148 @@ function render(): void {
   const privBtn = el('button', 'link-btn', 'Privacy');
   privBtn.addEventListener('click', () => {
     showPrivacy = !showPrivacy;
-    render();
+    syncPrivacy();
   });
 
   dataBtns.append(privBtn, exportBtn, importBtn, delBtn);
   footer.appendChild(dataBtns);
   shell.appendChild(footer);
 
-  if (showPrivacy) {
-    const privCard = el('div', 'card');
-    privCard.append(
-      el('h2', '', 'Privacy'),
-      el('p', 'muted', 'All lessons, problem history, and games stay on your device. There are no ads, trackers, or analytics.'),
-      el('p', 'muted', 'Outside requests: Cloudflare (static hosting and Access sign-in logs), Google (sign-in for allowlisted adults on the Coach), and Google Gemini API (short-term API retention when a signed-in adult taps AI Coach Review or Explain this move).')
-    );
-    shell.appendChild(privCard);
-  }
+  privacySlot = el('div', 'privacy-slot');
+  shell.appendChild(privacySlot);
 
   root.replaceChildren(shell);
+  chromeMounted = true;
 }
 
-function renderLearn(): HTMLElement {
-  const wrap = el('div', 'learn-wrap');
+function syncChrome(): void {
+  for (const [tab, btn] of tabButtons) {
+    btn.classList.toggle('active', activeTab === tab);
+  }
+  const setPill = (btn: HTMLButtonElement | undefined, on: boolean, label: string) => {
+    if (!btn) return;
+    btn.classList.toggle('on', on);
+    btn.textContent = label;
+  };
+  setPill(pillButtons.eli5, state.eli5Mode, state.eli5Mode ? 'ELI5 Helper: ON' : 'ELI5 Helper: OFF');
+  setPill(pillButtons.coords, state.showCoords, state.showCoords ? 'Coords: ON' : 'Coords: OFF');
+  setPill(pillButtons.moveNums, state.showMoveNumbers, state.showMoveNumbers ? 'Move #s: ON' : 'Move #s: OFF');
+  setPill(pillButtons.sound, state.soundOn, state.soundOn ? 'Sound: ON' : 'Sound: OFF');
+  setPill(pillButtons.speech, state.speechOn, state.speechOn ? 'Voice: ON' : 'Voice: OFF');
+  setPill(pillButtons.hc, state.highContrast, state.highContrast ? 'Contrast+' : 'Contrast');
+  syncPrivacy();
+}
 
-  if (learnPhase === 'list' || !currentLesson) {
-    const intro = el('div', 'card');
+function syncPrivacy(): void {
+  if (!privacySlot) return;
+  if (!showPrivacy) {
+    privacySlot.replaceChildren();
+    return;
+  }
+  const privCard = el('div', 'card');
+  privCard.append(
+    el('h2', '', 'Privacy'),
+    el('p', 'muted', 'All lessons, problem history, and games stay on your device. There are no ads, trackers, or analytics.'),
+    el('p', 'muted', 'Outside requests: Cloudflare (static hosting and Access sign-in logs), Google (sign-in for allowlisted adults on the Coach), and Google Gemini API (short-term API retention when a signed-in adult taps AI Coach Review or Explain this move).')
+  );
+  privacySlot.replaceChildren(privCard);
+}
+
+function ensureBoardLayout(viewKey: string): { boardBox: HTMLElement; sidePanel: HTMLElement } {
+  if (mountedViewKey === viewKey && activeBoardBox && activeSidePanel && mainEl?.contains(activeBoardBox)) {
+    return { boardBox: activeBoardBox, sidePanel: activeSidePanel };
+  }
+  const layout = el('div', 'play-layout');
+  const boardBox = el('div', 'board-box');
+  const sidePanel = el('div', 'side-panel card');
+  layout.append(boardBox, sidePanel);
+  mainEl?.replaceChildren(layout);
+  mountedViewKey = viewKey;
+  activeBoardBox = boardBox;
+  activeSidePanel = sidePanel;
+  return { boardBox, sidePanel };
+}
+
+function buildPlayerHud(
+  blackName: string,
+  whiteName: string,
+  blackCaps: number,
+  whiteCaps: number,
+  turn: number,
+  gameOver: boolean,
+  whiteThinking: boolean
+): HTMLElement {
+  const row = el('div', 'hud-row');
+
+  const makeCard = (color: number, name: string, caps: number, active: boolean, thinking: boolean) => {
+    const card = el('div', `hud-card${active && !gameOver ? ' active' : ''}`);
+    const stone = el('span', `hud-stone ${color === BLACK ? 'is-black' : 'is-white'}`);
+    const meta = el('div', 'hud-meta');
+    const title = el('div', 'hud-name', name);
+    const sub = el('div', 'hud-caps', `${caps} ${caps === 1 ? 'capture' : 'captures'}`);
+    meta.append(title, sub);
+    card.append(stone, meta);
+    if (thinking) {
+      const badge = el('span', 'thinking-badge');
+      badge.append(el('span', 'thinking-dot'), 'Thinking…');
+      card.appendChild(badge);
+    } else if (active && !gameOver) {
+      card.appendChild(el('span', 'turn-badge', 'To play'));
+    }
+    return card;
+  };
+
+  row.append(
+    makeCard(BLACK, blackName, blackCaps, turn === BLACK, false),
+    makeCard(WHITE, whiteName, whiteCaps, turn === WHITE, whiteThinking)
+  );
+  return row;
+}
+
+function render(): void {
+  const root = document.getElementById('app');
+  if (!root) return;
+  if (!chromeMounted) {
+    mountChrome(root);
+  }
+  syncChrome();
+  if (!mainEl) return;
+
+  if (activeTab === 'learn') {
+    if (learnPhase === 'list' || !currentLesson) {
+      mountedViewKey = 'learn-list';
+      activeBoardBox = null;
+      activeSidePanel = null;
+      mainEl.replaceChildren(renderLearnList());
+    } else {
+      updateLearnBoard();
+    }
+  } else if (activeTab === 'problems') {
+    updateProblemsView();
+  } else if (activeTab === 'computer') {
+    updatePlayView('computer');
+  } else if (activeTab === 'shared') {
+    updatePlayView('shared');
+  } else if (activeTab === 'friend') {
+    if (!roomState) {
+      mountedViewKey = 'friend-lobby';
+      activeBoardBox = null;
+      activeSidePanel = null;
+      mainEl.replaceChildren(renderFriendLobby());
+    } else {
+      updateFriendBoard();
+    }
+  } else {
+    mountedViewKey = 'qa';
+    activeBoardBox = null;
+    activeSidePanel = null;
+    mainEl.replaceChildren(renderQA());
+  }
+}
+
+function renderLearnList(): HTMLElement {
+  const wrap = el('div', 'learn-wrap');
+  const intro = el('div', 'card');
     const nextLesson =
       lessonsData.lessons.find((l) => !state.completedLessons.includes(l.id)) ?? lessonsData.lessons[0];
 
@@ -860,13 +1114,14 @@ function renderLearn(): HTMLElement {
         grid.appendChild(card);
       }
       sec.appendChild(grid);
-      wrap.appendChild(sec);
-    }
-    return wrap;
+    wrap.appendChild(sec);
   }
+  return wrap;
+}
 
-  const panel = el('div', 'play-layout');
-  const boardBox = el('div', 'board-box');
+function updateLearnBoard(): void {
+  if (!currentLesson) return;
+  const { boardBox, sidePanel } = ensureBoardLayout('learn-board');
   const pulse =
     learnPhase === 'problem' && currentLesson.problems[problemIndex].targetPoint >= 0
       ? [currentLesson.problems[problemIndex].targetPoint]
@@ -878,14 +1133,16 @@ function renderLearn(): HTMLElement {
     liberties: engine.getLiberties(),
     lastMove: engine.lastMove,
     ghostPoint: -1,
+    turn: engine.turn,
     pulsePoints: pulse,
     showHelpers: state.eli5Mode || currentLesson.stage === 1,
     highContrast: state.highContrast,
+    showCoords: state.showCoords,
     disabled: learnPhase === 'demo',
     onSelectPoint: handleProblemMove,
   });
 
-  const side = el('div', 'side-panel card');
+  const nodes: Node[] = [];
   const backBtn = el('button', 'btn secondary', '← All lessons');
   backBtn.addEventListener('click', () => {
     clearDemoTimer();
@@ -894,7 +1151,7 @@ function renderLearn(): HTMLElement {
     render();
   });
 
-  side.append(
+  nodes.push(
     backBtn,
     el('h2', '', currentLesson.title),
     el('p', 'muted', currentLesson.summary),
@@ -917,7 +1174,7 @@ function renderLearn(): HTMLElement {
     actions.append(replayBtn, tryBtn);
   } else {
     const prob = currentLesson.problems[problemIndex];
-    side.append(el('div', 'muted', `Problem ${problemIndex + 1} of ${currentLesson.problems.length}`));
+    nodes.push(el('div', 'muted', `Problem ${problemIndex + 1} of ${currentLesson.problems.length}`));
 
     if (prob.goal === 'pass') {
       const passBtn = el('button', 'btn primary', 'Pass');
@@ -940,15 +1197,12 @@ function renderLearn(): HTMLElement {
     actions.append(hintBtn, resetBtn);
   }
 
-  side.appendChild(actions);
-  panel.append(boardBox, side);
-  wrap.appendChild(panel);
-  return wrap;
+  nodes.push(actions);
+  sidePanel.replaceChildren(...nodes);
 }
 
-function renderProblems(): HTMLElement {
-  const layout = el('div', 'play-layout');
-  const boardBox = el('div', 'board-box');
+function updateProblemsView(): void {
+  const { boardBox, sidePanel } = ensureBoardLayout('problems');
   const prob = activeBankProblem ?? getDailyProblem();
 
   renderBoard(boardBox, {
@@ -957,17 +1211,19 @@ function renderProblems(): HTMLElement {
     liberties: engine.getLiberties(),
     lastMove: engine.lastMove,
     ghostPoint: -1,
+    turn: engine.turn,
     pulsePoints: prob.targetPoint >= 0 ? [prob.targetPoint] : [],
     showHelpers: state.eli5Mode,
     highContrast: state.highContrast,
+    showCoords: state.showCoords,
     onSelectPoint: handleBankProblemMove,
   });
 
-  const side = el('div', 'side-panel card');
+  const nodes: Node[] = [];
   const dueIds = getDueProblemIds();
   const daily = getDailyProblem();
 
-  side.append(
+  nodes.push(
     el('h2', '', `Problem ${prob.id.toUpperCase()} (${prob.category}, Level ${prob.level})`),
     el('div', 'muted', `Solved ${state.solvedProblems.length}/${problemsData.problems.length} · Due for review: ${dueIds.length}`),
     el('div', 'feedback-box', bankFeedback || prob.prompt)
@@ -1032,7 +1288,7 @@ function renderProblems(): HTMLElement {
   });
 
   actions.append(dailyBtn, hintBtn, resetBtn, explainBtn, nextBtn);
-  side.appendChild(actions);
+  nodes.push(actions);
 
   const filters = el('div', 'presets');
   (['all', 'capture', 'escape', 'tactics', 'due'] as const).forEach((f) => {
@@ -1043,15 +1299,13 @@ function renderProblems(): HTMLElement {
     });
     filters.appendChild(b);
   });
-  side.appendChild(filters);
+  nodes.push(filters);
 
-  layout.append(boardBox, side);
-  return layout;
+  sidePanel.replaceChildren(...nodes);
 }
 
-function renderPlay(mode: 'computer' | 'shared'): HTMLElement {
-  const layout = el('div', 'play-layout');
-  const boardBox = el('div', 'board-box');
+function updatePlayView(mode: 'computer' | 'shared'): void {
+  const { boardBox, sidePanel } = ensureBoardLayout(`play-${mode}`);
 
   if (currentGame) {
     renderBoard(boardBox, {
@@ -1062,15 +1316,36 @@ function renderPlay(mode: 'computer' | 'shared'): HTMLElement {
       deadPoints: deadOverlay,
       lastMove: engine.lastMove,
       ghostPoint,
+      turn: engine.turn,
       showHelpers: state.eli5Mode,
       highContrast: state.highContrast,
-      disabled: false,
+      showCoords: state.showCoords,
+      showMoveNumbers: state.showMoveNumbers,
+      moveNumbers: state.showMoveNumbers ? moveNumbersCache : null,
+      capturedPoints: lastCaptured,
+      disabled: aiThinking,
       onSelectPoint: handleBoardSelectInGame,
     });
   }
 
-  const side = el('div', 'side-panel card');
-  side.appendChild(el('h2', '', mode === 'computer' ? `Play Computer (GTG Level ${state.gtgLevel})` : 'Two on one device'));
+  const nodes: Node[] = [];
+  nodes.push(el('h2', '', mode === 'computer' ? `Play Computer (GTG Level ${state.gtgLevel})` : 'Two on one device'));
+
+  if (currentGame) {
+    const blackName = mode === 'computer' ? 'You (Black)' : 'Black';
+    const whiteName = mode === 'computer' ? `Computer (Lv ${currentGame.level})` : 'White';
+    nodes.push(
+      buildPlayerHud(
+        blackName,
+        whiteName,
+        engine.captures(BLACK),
+        engine.captures(WHITE),
+        engine.turn,
+        engine.winner !== 0,
+        aiThinking
+      )
+    );
+  }
 
   const presets = el('div', 'presets');
   if (mode === 'computer') {
@@ -1094,7 +1369,7 @@ function renderPlay(mode: 'computer' | 'shared'): HTMLElement {
       presets.appendChild(b);
     }
   }
-  side.appendChild(presets);
+  nodes.push(presets);
 
   if (currentGame) {
     const capTarget =
@@ -1103,9 +1378,8 @@ function renderPlay(mode: 'computer' | 'shared'): HTMLElement {
         : currentGame.handicap >= 2
         ? ` (${currentGame.handicap}-stone handicap, 0.5 komi)`
         : ' (Area scoring, 7.5 komi)';
-    side.append(
+    nodes.push(
       el('div', 'muted', `${currentGame.size}x${currentGame.size}${capTarget}${currentGame.assisted ? ' · Unranked' : ''}`),
-      el('div', 'score-row', `Captures — Black: ${engine.captures(BLACK)} · White: ${engine.captures(WHITE)}`),
       el('div', 'feedback-box', playNote || scoreSummary || 'Make a move.')
     );
 
@@ -1115,7 +1389,7 @@ function renderPlay(mode: 'computer' | 'shared'): HTMLElement {
     undoBtn.addEventListener('click', undoLastMove);
 
     const passBtn = el('button', 'btn secondary', 'Pass');
-    passBtn.disabled = engine.winner !== 0 || currentGame.captureTarget > 0;
+    passBtn.disabled = engine.winner !== 0 || currentGame.captureTarget > 0 || aiThinking;
     passBtn.addEventListener('click', () => handleBoardSelectInGame(PASS_POINT));
 
     const newBtn = el('button', 'btn primary', 'New game');
@@ -1131,7 +1405,7 @@ function renderPlay(mode: 'computer' | 'shared'): HTMLElement {
     );
 
     actions.append(undoBtn, passBtn, newBtn);
-    side.appendChild(actions);
+    nodes.push(actions);
 
     if (engine.winner !== 0 && currentGame.captureTarget === 0) {
       const coachRow = el('div', 'actions');
@@ -1146,7 +1420,6 @@ function renderPlay(mode: 'computer' | 'shared'): HTMLElement {
         coachNotes = 'Analyzing key moments…';
         render();
 
-        // Always compute free on-device concept notes as instant fallback
         const freeNotes: string[] = [];
         engine.newGame(currentGame!.size, currentGame!.komiX2, 0);
         if (currentGame!.handicap >= 2) engine.setupHandicap(currentGame!.handicap);
@@ -1191,15 +1464,14 @@ function renderPlay(mode: 'computer' | 'shared'): HTMLElement {
       });
 
       coachRow.append(voiceBtn, reviewBtn);
-      side.appendChild(coachRow);
+      nodes.push(coachRow);
       if (coachNotes) {
-        side.appendChild(el('div', 'feedback-box', coachNotes));
+        nodes.push(el('div', 'feedback-box', coachNotes));
       }
     }
   }
 
-  layout.append(boardBox, side);
-  return layout;
+  sidePanel.replaceChildren(...nodes);
 }
 
 function connectRoomSocket(code: string, token: string): void {
@@ -1248,116 +1520,116 @@ function connectRoomSocket(code: string, token: string): void {
   };
 }
 
-function renderFriendRoom(): HTMLElement {
+function renderFriendLobby(): HTMLElement {
   const layout = el('div', 'play-layout');
 
-  if (!roomState) {
-    const createCard = el('div', 'card side-panel');
-    createCard.append(
-      el('h2', '', 'Create a room'),
-      el('p', 'muted', 'No names, no chat, no sign-in. Hints and the coach are off in rooms (honour-based).')
-    );
+  const createCard = el('div', 'card side-panel');
+  createCard.append(
+    el('h2', '', 'Create a room'),
+    el('p', 'muted', 'No names, no chat, no sign-in. Hints and the coach are off in rooms (honour-based).')
+  );
 
-    const sizeRow = el('div', 'presets');
-    for (const sz of [9, 13, 19]) {
-      const b = el('button', `btn secondary small ${roomSizeOpt === sz ? 'primary' : ''}`, `${sz}x${sz}`);
-      b.addEventListener('click', () => {
-        roomSizeOpt = sz;
-        render();
-      });
-      sizeRow.appendChild(b);
-    }
-
-    const hcRow = el('div', 'presets');
-    for (const hc of [0, 2, 3, 4, 5, 9]) {
-      const b = el('button', `btn secondary small ${roomHandicapOpt === hc ? 'primary' : ''}`, hc === 0 ? 'Even (7.5)' : `${hc}H (0.5)`);
-      b.addEventListener('click', () => {
-        roomHandicapOpt = hc;
-        render();
-      });
-      hcRow.appendChild(b);
-    }
-
-    const clockBtn = el('button', `pill ${roomClocksOpt ? 'on' : ''}`, roomClocksOpt ? 'Clocks: 10m + 20s' : 'Clocks: OFF (5m/move)');
-    clockBtn.addEventListener('click', () => {
-      roomClocksOpt = !roomClocksOpt;
+  const sizeRow = el('div', 'presets');
+  for (const sz of [9, 13, 19]) {
+    const b = el('button', `btn secondary small ${roomSizeOpt === sz ? 'primary' : ''}`, `${sz}x${sz}`);
+    b.addEventListener('click', () => {
+      roomSizeOpt = sz;
       render();
     });
-
-    const createBtn = el('button', 'btn primary', 'Create room');
-    createBtn.addEventListener('click', async () => {
-      roomStatus = 'Creating room…';
-      render();
-      try {
-        const res = await fetch('./api/rooms', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ size: roomSizeOpt, handicap: roomHandicapOpt, clocksOn: roomClocksOpt }),
-        });
-        const data = (await res.json()) as { ok: boolean; seat?: 1; token?: string; state?: RemoteRoomState; reason?: string };
-        if (data.ok && data.token && data.state) {
-          roomSeat = 1;
-          roomToken = data.token;
-          roomState = data.state;
-          connectRoomSocket(roomState.code, roomToken);
-        } else {
-          roomStatus = data.reason ?? 'Could not create room.';
-          render();
-        }
-      } catch {
-        roomStatus = 'Rooms require the Cloudflare Worker.';
-        render();
-      }
-    });
-
-    createCard.append(sizeRow, hcRow, clockBtn, createBtn);
-
-    const joinCard = el('div', 'card side-panel');
-    joinCard.append(el('h2', '', 'Join a room'));
-    const input = document.createElement('input');
-    input.type = 'text';
-    input.maxLength = 6;
-    input.placeholder = '6-char code';
-    input.value = roomJoinCode;
-    input.addEventListener('input', () => {
-      roomJoinCode = input.value.toUpperCase().replace(/[^A-Z0-9]/g, '');
-      input.value = roomJoinCode;
-    });
-
-    const joinBtn = el('button', 'btn primary', 'Join');
-    joinBtn.addEventListener('click', async () => {
-      if (roomJoinCode.length !== 6) {
-        roomStatus = 'Enter a 6-character room code.';
-        render();
-        return;
-      }
-      roomStatus = 'Joining…';
-      render();
-      try {
-        const res = await fetch(`./api/rooms/${roomJoinCode}/join`, { method: 'POST' });
-        const data = (await res.json()) as { ok: boolean; seat?: 2; token?: string; state?: RemoteRoomState; reason?: string };
-        if (data.ok && data.token && data.state) {
-          roomSeat = 2;
-          roomToken = data.token;
-          roomState = data.state;
-          connectRoomSocket(roomState.code, roomToken);
-        } else {
-          roomStatus = data.reason ?? 'Could not join room.';
-          render();
-        }
-      } catch {
-        roomStatus = 'Could not reach room.';
-        render();
-      }
-    });
-
-    joinCard.append(input, joinBtn, el('div', 'muted', roomStatus));
-    layout.append(createCard, joinCard);
-    return layout;
+    sizeRow.appendChild(b);
   }
 
-  // Active room board
-  const boardBox = el('div', 'board-box');
+  const hcRow = el('div', 'presets');
+  for (const hc of [0, 2, 3, 4, 5, 9]) {
+    const b = el('button', `btn secondary small ${roomHandicapOpt === hc ? 'primary' : ''}`, hc === 0 ? 'Even (7.5)' : `${hc}H (0.5)`);
+    b.addEventListener('click', () => {
+      roomHandicapOpt = hc;
+      render();
+    });
+    hcRow.appendChild(b);
+  }
+
+  const clockBtn = el('button', `pill ${roomClocksOpt ? 'on' : ''}`, roomClocksOpt ? 'Clocks: 10m + 20s' : 'Clocks: OFF (5m/move)');
+  clockBtn.addEventListener('click', () => {
+    roomClocksOpt = !roomClocksOpt;
+    render();
+  });
+
+  const createBtn = el('button', 'btn primary', 'Create room');
+  createBtn.addEventListener('click', async () => {
+    roomStatus = 'Creating room…';
+    render();
+    try {
+      const res = await fetch('./api/rooms', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ size: roomSizeOpt, handicap: roomHandicapOpt, clocksOn: roomClocksOpt }),
+      });
+      const data = (await res.json()) as { ok: boolean; seat?: 1; token?: string; state?: RemoteRoomState; reason?: string };
+      if (data.ok && data.token && data.state) {
+        roomSeat = 1;
+        roomToken = data.token;
+        roomState = data.state;
+        connectRoomSocket(roomState.code, roomToken);
+      } else {
+        roomStatus = data.reason ?? 'Could not create room.';
+        render();
+      }
+    } catch {
+      roomStatus = 'Rooms require the Cloudflare Worker.';
+      render();
+    }
+  });
+
+  createCard.append(sizeRow, hcRow, clockBtn, createBtn);
+
+  const joinCard = el('div', 'card side-panel');
+  joinCard.append(el('h2', '', 'Join a room'));
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.maxLength = 6;
+  input.placeholder = '6-char code';
+  input.value = roomJoinCode;
+  input.addEventListener('input', () => {
+    roomJoinCode = input.value.toUpperCase().replace(/[^A-Z0-9]/g, '');
+    input.value = roomJoinCode;
+  });
+
+  const joinBtn = el('button', 'btn primary', 'Join');
+  joinBtn.addEventListener('click', async () => {
+    if (roomJoinCode.length !== 6) {
+      roomStatus = 'Enter a 6-character room code.';
+      render();
+      return;
+    }
+    roomStatus = 'Joining…';
+    render();
+    try {
+      const res = await fetch(`./api/rooms/${roomJoinCode}/join`, { method: 'POST' });
+      const data = (await res.json()) as { ok: boolean; seat?: 2; token?: string; state?: RemoteRoomState; reason?: string };
+      if (data.ok && data.token && data.state) {
+        roomSeat = 2;
+        roomToken = data.token;
+        roomState = data.state;
+        connectRoomSocket(roomState.code, roomToken);
+      } else {
+        roomStatus = data.reason ?? 'Could not join room.';
+        render();
+      }
+    } catch {
+      roomStatus = 'Could not reach room.';
+      render();
+    }
+  });
+
+  joinCard.append(input, joinBtn, el('div', 'muted', roomStatus));
+  layout.append(createCard, joinCard);
+  return layout;
+}
+
+function updateFriendBoard(): void {
+  if (!roomState) return;
+  const { boardBox, sidePanel } = ensureBoardLayout(`friend-room-${roomState.code}`);
   const deadArr = new Uint8Array(roomState.size * roomState.size);
   for (const idx of roomState.deadMarks) deadArr[idx] = 1;
 
@@ -1367,8 +1639,10 @@ function renderFriendRoom(): HTMLElement {
     deadPoints: roomState.phase === 'marking' ? deadArr : null,
     lastMove: engine.lastMove,
     ghostPoint,
-    showHelpers: false, // Hints off in rooms
+    turn: roomState.turn,
+    showHelpers: false,
     highContrast: state.highContrast,
+    showCoords: state.showCoords,
     disabled: roomState.phase === 'finished' || roomState.phase === 'waiting',
     onSelectPoint: (idx) => {
       if (!roomSocket || !roomState) return;
@@ -1390,17 +1664,26 @@ function renderFriendRoom(): HTMLElement {
     },
   });
 
-  const side = el('div', 'side-panel card');
+  const nodes: Node[] = [];
   const shareUrl = `${location.origin}/#room=${roomState.code}`;
-  side.append(
+  nodes.push(
     el('h2', '', `Room ${roomState.code} (You are ${roomSeat === 1 ? 'Black' : 'White'})`),
+    buildPlayerHud(
+      roomSeat === 1 ? 'You (Black)' : 'Friend (Black)',
+      roomSeat === 2 ? 'You (White)' : 'Friend (White)',
+      engine.captures(BLACK),
+      engine.captures(WHITE),
+      roomState.turn,
+      roomState.phase === 'finished',
+      false
+    ),
     el('div', 'muted', `Share link: ${shareUrl}`),
     el('div', 'feedback-box', roomStatus)
   );
 
   if (roomState.clocksOn) {
     const fmt = (ms: number) => `${Math.floor(ms / 60000)}:${String(Math.floor((ms % 60000) / 1000)).padStart(2, '0')}`;
-    side.append(el('div', 'score-row', `Clocks — Black ${fmt(roomState.blackMs)} · White ${fmt(roomState.whiteMs)}`));
+    nodes.push(el('div', 'score-row', `Clocks — Black ${fmt(roomState.blackMs)} · White ${fmt(roomState.whiteMs)}`));
   }
 
   const actions = el('div', 'actions');
@@ -1428,10 +1711,8 @@ function renderFriendRoom(): HTMLElement {
     render();
   });
   actions.appendChild(leaveBtn);
-  side.appendChild(actions);
-
-  layout.append(boardBox, side);
-  return layout;
+  nodes.push(actions);
+  sidePanel.replaceChildren(...nodes);
 }
 
 function submitQA(questionText: string): void {
@@ -1523,6 +1804,7 @@ async function boot(): Promise<void> {
     fetch('./data/problems.json'),
   ]);
   engine = eng;
+  engineWorker = new EngineWorkerClient(eng, './engine-worker.js');
   lessonsData = (await lRes.json()) as LessonsPayload;
   problemsData = (await pRes.json()) as ProblemsPayload;
 
