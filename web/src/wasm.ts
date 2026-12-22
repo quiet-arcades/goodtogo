@@ -28,6 +28,10 @@ export const GOAL_CAPTURE_ANY = 1;
 export const GOAL_CAPTURE_TARGET = 2;
 export const GOAL_SAVE_TARGET = 3;
 
+export const SOLVE_INCORRECT = 0;
+export const SOLVE_CONTINUE = 1;
+export const SOLVE_SOLVED = 2;
+
 export interface RulesExports {
   memory: WebAssembly.Memory;
   _initialize?: () => void;
@@ -69,6 +73,14 @@ export interface RulesExports {
   gtg_analyze_position(playouts: number, seed: number): number;
   gtg_analysis_winrate_bp(): number;
   gtg_analysis_lead_x2(): number;
+  gtg_solve_step(
+    playerMove: number,
+    goal: number,
+    targetPoint: number,
+    maxDepth: number,
+    regionRadius: number
+  ): number;
+  gtg_solve_reply(): number;
 }
 
 export class RulesEngine {
@@ -142,6 +154,18 @@ export class RulesEngine {
     regionRadius = 2
   ): boolean {
     return this.e.gtg_solve(firstMove, goal, targetPoint, maxDepth, regionRadius) === 1;
+  }
+
+  solveStep(
+    playerMove: number,
+    goal: number,
+    targetPoint: number,
+    maxDepth = 3,
+    regionRadius = 2
+  ): { status: number; replyMove: number } {
+    const status = this.e.gtg_solve_step(playerMove, goal, targetPoint, maxDepth, regionRadius);
+    const replyMove = this.e.gtg_solve_reply();
+    return { status, replyMove };
   }
 
   get turn(): number {

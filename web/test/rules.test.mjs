@@ -105,16 +105,17 @@ test('All lesson demos and problems replay cleanly in rules.wasm', async () => {
           `Accepted move ${mv} illegal in ${lesson.id} problem ${i + 1}`
         );
 
+        const depth = prob.maxDepth ?? 3;
         if (prob.goal === 'capture_target') {
-          assert.equal(
-            e.gtg_solve(mv, GOAL_CAPTURE_TARGET, prob.targetPoint, 3, 2),
-            1,
+          assert.notEqual(
+            e.gtg_solve_step(mv, GOAL_CAPTURE_TARGET, prob.targetPoint, depth, 2),
+            0,
             `Solver rejected accepted move ${mv} in ${lesson.id} problem ${i + 1}`
           );
         } else if (prob.goal === 'save_target') {
-          assert.equal(
-            e.gtg_solve(mv, GOAL_SAVE_TARGET, prob.targetPoint, 3, 2),
-            1,
+          assert.notEqual(
+            e.gtg_solve_step(mv, GOAL_SAVE_TARGET, prob.targetPoint, depth, 2),
+            0,
             `Solver rejected save move ${mv} in ${lesson.id} problem ${i + 1}`
           );
         } else if (prob.goal === 'reduce_to_one') {
@@ -132,13 +133,14 @@ test('All lesson demos and problems replay cleanly in rules.wasm', async () => {
   }
 });
 
-test('All 150 problems in problems.json are proved by the WASM solver', async () => {
+test('All 200+ problems in problems.json are proved by the WASM solver', async () => {
   const e = await loadWasm();
   const data = JSON.parse(readFileSync(join(root, 'web', 'data', 'problems.json'), 'utf8'));
-  assert.ok(data.problems.length >= 150, `Expected >= 150 problems, got ${data.problems.length}`);
+  assert.ok(data.problems.length >= 200, `Expected >= 200 problems, got ${data.problems.length}`);
 
   for (const prob of data.problems) {
     assert.ok(prob.acceptedMoves.length > 0, `Problem ${prob.id} has no acceptedMoves`);
+    const depth = prob.maxDepth ?? 3;
     for (const mv of prob.acceptedMoves) {
       e.gtg_new_game(prob.size, 15, 0);
       for (const [idx, color] of prob.stones) {
@@ -147,10 +149,10 @@ test('All 150 problems in problems.json are proved by the WASM solver', async ()
       e.gtg_set_turn(prob.turn);
       e.gtg_reset_history();
       const goal = prob.goal === 'capture_target' ? GOAL_CAPTURE_TARGET : GOAL_SAVE_TARGET;
-      assert.equal(
-        e.gtg_solve(mv, goal, prob.targetPoint, 3, 2),
-        1,
-        `Solver rejected ${prob.id} move ${mv}`
+      assert.notEqual(
+        e.gtg_solve_step(mv, goal, prob.targetPoint, depth, 2),
+        0,
+        `Solver rejected ${prob.id} move ${mv} (depth=${depth})`
       );
     }
   }

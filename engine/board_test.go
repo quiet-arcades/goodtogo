@@ -234,3 +234,78 @@ func TestMCTSTreeAndAnalyzePosition(t *testing.T) {
 		t.Fatalf("expected positive scoreLeadX2 on Black-dominated 5x5, got %d", leadX2)
 	}
 }
+
+func TestSolverMultiMoveAndRefutation(t *testing.T) {
+	// 1) s4-snapback 5x5 position
+	sb := NewBoard(5, 15, 0)
+	for _, s := range [][2]int{
+		{2, 2}, {5, 2}, {6, 2}, {7, 2},
+		{3, 1}, {8, 1}, {10, 1}, {11, 1}, {12, 1},
+	} {
+		sb.SetStone(s[0], uint8(s[1]))
+	}
+	sb.Turn = Black
+	sb.ResetHistory()
+
+	status, reply := SolveStep(sb, 1, GoalCaptureTarget, 2, 3, 2)
+	if status != SolveContinue || reply != 0 {
+		t.Fatalf("expected snapback throw-in at 1 -> SolveContinue reply=0, got status=%d reply=%d", status, reply)
+	}
+	sb.Play(1)
+	sb.Play(0)
+	status2, reply2 := SolveStep(sb, 1, GoalCaptureTarget, 2, 1, 2)
+	if status2 != SolveSolved || reply2 != NoMove {
+		t.Fatalf("expected snapback recapture at 1 -> SolveSolved, got status=%d reply=%d", status2, reply2)
+	}
+
+	// Wrong move on snapback returns SolveIncorrect with a legal refutation move
+	sbWrong := NewBoard(5, 15, 0)
+	for _, s := range [][2]int{
+		{2, 2}, {5, 2}, {6, 2}, {7, 2},
+		{3, 1}, {8, 1}, {10, 1}, {11, 1}, {12, 1},
+	} {
+		sbWrong.SetStone(s[0], uint8(s[1]))
+	}
+	sbWrong.Turn = Black
+	sbWrong.ResetHistory()
+
+	wStatus, wReply := SolveStep(sbWrong, 20, GoalCaptureTarget, 2, 3, 2)
+	if wStatus != SolveIncorrect || wReply < 0 {
+		t.Fatalf("expected wrong move 20 -> SolveIncorrect with legal reply, got status=%d reply=%d", wStatus, wReply)
+	}
+
+	// 2) 7x7 2-move edge chase: push White onto 1st line (with (0,1) walled off), White extends, Black captures
+	ec := NewBoard(7, 15, 0)
+	ec.SetStone(pt(7, 1, 2), White)
+	ec.SetStone(pt(7, 2, 2), Black)
+	ec.SetStone(pt(7, 1, 1), Black)
+	ec.SetStone(pt(7, 0, 1), Black)
+	ec.Turn = Black
+	ec.ResetHistory()
+
+	// Winning first move (1,3) -> pushes White onto (0,2), where (0,3) is its last liberty
+	eStatus, eReply := SolveStep(ec, pt(7, 1, 3), GoalCaptureTarget, pt(7, 1, 2), 3, 2)
+	if eStatus != SolveContinue || eReply != pt(7, 0, 2) {
+		t.Fatalf("expected edge chase (1,3) -> SolveContinue reply=(0,2), got status=%d reply=%d", eStatus, eReply)
+	}
+	ec.Play(pt(7, 1, 3))
+	ec.Play(eReply)
+	st2, reply2 := SolveStep(ec, pt(7, 0, 3), GoalCaptureTarget, pt(7, 1, 2), 1, 2)
+	if st2 != SolveSolved || reply2 != NoMove {
+		t.Fatalf("expected follow-up capture at (0,3) -> SolveSolved, got status=%d reply=%d", st2, reply2)
+	}
+
+	// 3) 5x5 atari save wrong move -> SolveIncorrect with White capturing target
+	sv := NewBoard(5, 15, 0)
+	sv.SetStone(pt(5, 2, 2), Black)
+	sv.SetStone(pt(5, 1, 2), White)
+	sv.SetStone(pt(5, 3, 2), White)
+	sv.SetStone(pt(5, 2, 1), White)
+	sv.Turn = Black
+	sv.ResetHistory()
+
+	svStatus, svReply := SolveStep(sv, pt(5, 0, 0), GoalSaveTarget, pt(5, 2, 2), 3, 2)
+	if svStatus != SolveIncorrect || svReply != pt(5, 2, 3) {
+		t.Fatalf("expected wrong save move -> SolveIncorrect with capture reply (2,3), got status=%d reply=%d", svStatus, svReply)
+	}
+}
